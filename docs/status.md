@@ -4,8 +4,8 @@
 
 | Этап | Результат | Статус |
 | --- | --- | --- |
-| 1. Репозиторий | Workspace Rust 2024, lint policy, gitignore, CI Linux/Windows | Локальные check/fmt/clippy/test прошли на Rust 1.100.1; публикация требует авторизации GitHub |
-| 2. Графика | Изучен OSR lifetime contract; описан frame lease protocol | Блокирующее ограничение upstream CEF; работающий pipeline отсутствует |
+| 1. Репозиторий | Workspace Rust 2024, lint policy, gitignore, CI Linux/Windows | Опубликован коммит f2d8c15; CI Linux и Windows прошёл |
+| 2. Графика | wgpu GPU worker, shader compositor, recovery state machine; описан CEF frame lease protocol | Частичная реализация; импорт CEF и нативное окно отсутствуют |
 | 3. Сеть / SQLite | Критерии изоляции описаны | Реализация не начата |
 | 4. IPC / вкладки | Критерии изоляции описаны | Реализация не начата |
 | 5. AI / RAG | Критерии памяти и kill-switch описаны | Реализация не начата |
@@ -17,3 +17,39 @@
 с заданным порядком. Публичный CEF не поддерживает описанный в
 [cef-frame-lease.md](cef-frame-lease.md) протокол; требуется расширение CEF /
 Chromium и отдельная проверка native interop на обеих платформах.
+
+## Реализованная часть этапа 2
+
+`ioncore-render` использует закреплённый wgpu 28.0.0. Linux выбирает Vulkan,
+Windows — DX12; software adapter отвергается. Отдельный OS thread владеет
+инициализацией устройства, конфигурацией swapchain, получением и представлением
+кадров. Вызовы UI ограничены `try_send` и atomic shutdown. Join необходимо
+выполнять в supervisor, вне UI. Очередь команд ограничена восемью элементами;
+при Full вызывающий код должен повторить последнюю геометрию resize.
+
+Lost/Outdated поверхности запускает configure и пересоздание pipeline.
+Device lost запускает новый adapter/device; количество попыток ограничено,
+есть backoff, состояние вкладок worker не хранит и не меняет. Минимизация
+приостанавливает swapchain; device loss сохраняется до восстановления окна.
+OOM и ошибки GPU validation завершают worker с диагностикой.
+
+Композиционный WGSL shader читает GPU texture через `textureLoad`, CPU staging
+не предусмотрен. Отрисовка worker пока очищает поверхность: контент CEF не
+подключён. `require_cef_frame_leases()` возвращает явную ошибку недоступной
+интеграции; это не проверка реально запущенного CEF. Нативный window/event loop,
+CEF callbacks и импорт DMA-BUF/DXGI ещё предстоит реализовать.
+
+Диагностика устройства и создания pipeline без окна:
+
+```sh
+cargo run -p ioncore-render --example gpu_probe --locked
+```
+
+Она не подтверждает работоспособность swapchain, CEF, suspend/resume или
+восстановление реального драйвера после сбоя. Recovery unit tests проверяют
+решения конечного автомата; аппаратные сценарии требуют отдельной приёмки.
+
+Локальная проверка этой части этапа: Rust 1.100.1, cargo check/fmt/clippy
+без предупреждений; четыре recovery unit tests прошли. `gpu_probe` успешно
+создал Vulkan device и compositor pipeline на NVIDIA GeForce GTX 1650,
+драйвер 620.85.02. Проверки нативного окна и DX12 на оборудовании не выполнены.

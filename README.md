@@ -21,3 +21,13 @@ CEF SDK, модели и личные данные в репозиторий н�
 
 Порядок реализации и критерии приёмки: [docs/architecture.md](docs/architecture.md).
 Фактическая готовность подсистем: [docs/status.md](docs/status.md).
+
+Реализован отдельный графический worker wgpu с GPU-композитором и политикой
+восстановления поверхности/устройства. Проверка инициализации реального GPU:
+
+```sh
+cargo run -p ioncore-render --example gpu_probe --locked
+```
+
+Нативного окна и CEF texture import пока нет: требуется расширить контракт
+владения кадрами CEF, описанный в [docs/cef-frame-lease.md](docs/cef-frame-lease.md).

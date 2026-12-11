@@ -54,12 +54,14 @@ impl Gpu {
         if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
             return Err(RenderError::SoftwareAdapter);
         }
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("ioncore compositor device"),
-                ..Default::default()
-            })
-            .await?;
+        let descriptor = wgpu::DeviceDescriptor {
+            label: Some("ioncore compositor device"),
+            ..Default::default()
+        };
+        #[cfg(target_os = "linux")]
+        let (device, queue) = crate::native::linux::open_device(&adapter, &descriptor)?;
+        #[cfg(not(target_os = "linux"))]
+        let (device, queue) = adapter.request_device(&descriptor).await?;
         let faults = Arc::new(AtomicU8::new(0));
         let lost = Arc::clone(&faults);
         device.set_device_lost_callback(move |reason, message| {

@@ -5,13 +5,13 @@
 | Этап | Результат | Статус |
 | --- | --- | --- |
 | 1. Репозиторий | Workspace Rust 2024, lint policy, gitignore, CI Linux/Windows | Опубликован коммит f2d8c15; CI Linux и Windows прошёл |
-| 2. Графика | wgpu GPU worker, shader compositor, recovery state machine; описан CEF frame lease protocol | Частичная реализация; импорт CEF и нативное окно отсутствуют |
+| 2. Графика | winit + Surface, GPU worker/compositor, FrameLease state machine, DMA-BUF/Vulkan и DXGI/DX12 consumer | Частичная реализация; Linux native import проверен на GPU, расширение producer CEF ещё отсутствует |
 | 3. Сеть / SQLite | Критерии изоляции описаны | Реализация не начата |
 | 4. IPC / вкладки | Критерии изоляции описаны | Реализация не начата |
 | 5. AI / RAG | Критерии памяти и kill-switch описаны | Реализация не начата |
 | 6. UI / аудио | Критерии viewport и разрешений описаны | Реализация не начата |
 
-Бинарник bootstrap не создаёт окно и не запускает Chromium. Безопасность
+Бинарник создаёт нативное окно и swapchain, но не запускает Chromium. Безопасность
 сетевого стека, sandbox, изоляция моделей и zero-copy им не обеспечиваются.
 Этапы 3–6 не реализуются до разрешения обязательного этапа 2 в соответствии
 с заданным порядком. Публичный CEF не поддерживает описанный в
@@ -23,8 +23,8 @@ Chromium и отдельная проверка native interop на обеих �
 `ioncore-render` использует закреплённый wgpu 28.0.0. Linux выбирает Vulkan,
 Windows — DX12; software adapter отвергается. Отдельный OS thread владеет
 инициализацией устройства, конфигурацией swapchain, получением и представлением
-кадров. Вызовы UI ограничены `try_send` и atomic shutdown. Join необходимо
-выполнять в supervisor, вне UI. Очередь команд ограничена восемью элементами;
+кадров. Вызовы UI ограничены `try_send` и atomic shutdown. Join выполняется
+после завершения native event loop. Очередь команд ограничена восемью элементами;
 при Full вызывающий код должен повторить последнюю геометрию resize.
 
 Lost/Outdated поверхности запускает configure и пересоздание pipeline.
@@ -33,11 +33,33 @@ Device lost запускает новый adapter/device; количество �
 приостанавливает swapchain; device loss сохраняется до восстановления окна.
 OOM и ошибки GPU validation завершают worker с диагностикой.
 
-Композиционный WGSL shader читает GPU texture через `textureLoad`, CPU staging
-не предусмотрен. Отрисовка worker пока очищает поверхность: контент CEF не
-подключён. `require_cef_frame_leases()` возвращает явную ошибку недоступной
-интеграции; это не проверка реально запущенного CEF. Нативный window/event loop,
-CEF callbacks и импорт DMA-BUF/DXGI ещё предстоит реализовать.
+Композиционный WGSL shader читает GPU texture через `textureLoad`. Native
+consumer копирует внешний кадр только средствами GPU в собственную texture,
+согласованную с wgpu layout/state tracking. Основной путь не содержит CPU
+readback/upload. Контент CEF пока не подключён: приложение показывает очистку
+поверхности. `require_cef_frame_leases()` возвращает ошибку недоступной интеграции.
+
+Consumer проверяет DRM render node / DXGI LUID, формат и размеры; Linux также
+проверяет DRM modifier, число planes и общий backing allocation. GPU ждёт
+readiness через sync_file semaphore / DX12 shared fence. Native completion fence
+разрешает release только после последнего обращения к исходной памяти.
+Неподанные кадры освобождаются как Unused; отменённая in-flight работа сохраняет
+ресурсы в отдельном потоке очистки. Совместный лимит трёх импортов действует
+между поколениями устройств. Device loss оставляет producer lease в Quarantined,
+а не выдаёт ложное подтверждение успешного завершения. Смена capture session
+и device epoch отсекает запоздавшие кадры и повторные frame IDs.
+Завершённые копии освобождают исходный lease даже при нулевом размере
+поверхности. Поздно опрошенный старый кадр не заменяет уже опубликованный новый.
+EndFrameSession очищает показанный кадр и передаёт pending copies потоку очистки;
+это не считается доказательством уничтожения consumer GPU context.
+
+Это consumer-протокол, а не реализованное удержание Chromium capture buffer.
+Нет CEF dependency/runtime, producer extension, экспорта Chromium readiness
+fence или безопасного reclamation после разрыва связи с настоящим CEF.
+Нативные конструкторы требуют unsafe-подтверждения этих гарантий от доверенного
+producer. Сырые дескрипторы публичного OnAcceleratedPaint им не удовлетворяют.
+Требуется отдельная CEF/Chromium сборка; проверенная исходная ревизия CEF —
+`dd46a3761b5389255e1824c81ae1b131459f7cd0`, совместимый Chromium — `143.0.7499.193`.
 
 Диагностика устройства и создания pipeline без окна:
 
@@ -45,11 +67,35 @@ CEF callbacks и импорт DMA-BUF/DXGI ещё предстоит реали�
 cargo run -p ioncore-render --example gpu_probe --locked
 ```
 
-Она не подтверждает работоспособность swapchain, CEF, suspend/resume или
-восстановление реального драйвера после сбоя. Recovery unit tests проверяют
-решения конечного автомата; аппаратные сценарии требуют отдельной приёмки.
+Проверка окна (debug build):
 
-Локальная проверка этой части этапа: Rust 1.100.1, cargo check/fmt/clippy
-без предупреждений; четыре recovery unit tests прошли. `gpu_probe` успешно
-создал Vulkan device и compositor pipeline на NVIDIA GeForce GTX 1650,
-драйвер 620.85.02. Проверки нативного окна и DX12 на оборудовании не выполнены.
+```sh
+cargo run -p ioncore --locked -- --surface-smoke
+cargo run -p ioncore --locked -- --surface-smoke --x11
+```
+
+Обе команды прошли на NVIDIA GeForce GTX 1650, драйвер 620.85.02: реальный
+present, resize 1280×800 → 960×640, нулевой extent с восстановлением,
+два отдельных пересоздания swapchain по внедрённым Lost и Outdated. Проверка
+ждёт кадр нового поколения после каждой ошибки. Это не реальный сбой драйвера,
+не системный suspend/resume и не подтверждение сворачивания окна compositor-ом.
+Wayland учитывает размер, синхронно возвращённый request_inner_size(), даже
+если отдельного события Resized не было.
+
+Проверка импорта на аппаратном Vulkan (исключена из обычного headless CI):
+
+```sh
+cargo test -p ioncore-render --locked native::linux::tests -- --ignored --test-threads=1
+```
+
+Оба теста прошли на указанной GPU. Первый проверяет GPU producer → DMA-BUF /
+sync_file → native GPU copy → wgpu shader, сверяет каждый пиксель результата
+и release после fence. CPU readback есть только в проверке результата теста.
+Второй отменяет 64 импорта, дожидается native completion и освобождения lease;
+число открытых FD после прогрева не увеличилось. Это синтетический Vulkan
+producer, а не CEF, и ограниченная проверка ресурсов, а не длительный memory soak.
+
+Windows DXGI/DX12 consumer проходит cross-check и Clippy для
+x86_64-pc-windows-msvc. Запуск на Windows GPU, Windows Vulkan import, реальные
+device-loss/OOM, CEF lifetime/disconnect и длительная проверка утечек пока
+не выполнены. До их завершения этап 2 не принят, этап 3 не начат.

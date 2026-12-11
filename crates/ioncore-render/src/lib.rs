@@ -6,11 +6,17 @@
 
 pub mod compositor;
 pub mod gpu;
+pub mod lease;
+pub mod native;
 pub mod recovery;
 pub mod worker;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
+    #[error("native texture interoperability: {0}")]
+    Native(String),
+    #[error("native surface creation failed: {0}")]
+    Surface(#[from] wgpu::CreateSurfaceError),
     #[error("no supported hardware adapter: {0}")]
     Adapter(#[from] wgpu::RequestAdapterError),
     #[error("device initialization failed: {0}")]

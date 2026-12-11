@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
+mod app;
+
 fn main() -> ExitCode {
     if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -10,8 +12,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // The native event loop will own this thread. I/O uses an independent
-    // runtime; no block_on, inference or database work belongs on this thread.
-    eprintln!("Ioncore: project bootstrap. Native browser integration is not available yet.");
-    ExitCode::SUCCESS
+    let smoke = std::env::args().any(|argument| argument == "--surface-smoke");
+    let force_x11 = std::env::args().any(|argument| argument == "--x11");
+    match app::run(smoke, force_x11) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Ioncore: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

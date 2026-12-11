@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread::JoinHandle,
@@ -12,6 +12,8 @@ use crate::{
     RenderError,
     compositor::Compositor,
     gpu::{self, Fault, Gpu},
+    lease::FrameGate,
+    native::{CopyReaper, NativeFrame, PendingCopy},
     recovery::{Action, Extent, Recovery},
 };
 
@@ -19,12 +21,32 @@ use crate::{
 pub enum Command {
     Resize(Extent),
     Redraw,
+    Frame(NativeFrame),
+    /// Register a trusted capture session against the advertised device epoch.
+    BeginFrameSession {
+        session: u64,
+        device_epoch: u64,
+    },
+    /// Stop displaying this session and retire its copies asynchronously.
+    /// A disconnect alone never authorizes reclaiming a quarantined lease.
+    EndFrameSession {
+        session: u64,
+        device_epoch: u64,
+    },
+    /// Debug diagnostic: exercise real swapchain reconfiguration through the
+    /// same policy entry point used by acquisition errors. No driver reset.
+    #[cfg(debug_assertions)]
+    DiagnoseSurfaceLoss {
+        outdated: bool,
+    },
 }
 
 #[derive(Debug)]
 pub enum Event {
     Initialized,
+    ImportEpoch { device_epoch: u64 },
     Recovered { generation: u64 },
+    Presented { extent: Extent, generation: u64 },
     Failed(String),
     Stopped,
 }
@@ -33,15 +55,26 @@ pub enum Event {
 /// callers must retry the latest extent after Full; redraws may be coalesced.
 pub struct RenderHandle {
     sender: SyncSender<Command>,
-    stop: Arc<AtomicBool>,
+    signals: Arc<WorkerSignals>,
+}
+
+#[derive(Default)]
+struct WorkerSignals {
+    stop: AtomicBool,
+    import_epoch: AtomicU64,
 }
 
 impl RenderHandle {
+    /// Zero means import is unavailable. This state remains observable even
+    /// when the event queue is full. Register a fresh capture session on change.
+    pub fn import_epoch(&self) -> u64 {
+        self.signals.import_epoch.load(Ordering::Acquire)
+    }
     pub fn try_send(&self, command: Command) -> Result<(), TrySendError<Command>> {
         self.sender.try_send(command)
     }
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Release);
+        self.signals.stop.store(true, Ordering::Release);
     }
 }
 
@@ -60,6 +93,24 @@ pub struct RenderWorker {
 }
 
 impl RenderWorker {
+    /// Creating the surface and loading the graphics driver also happen on
+    /// the worker. The owned Arc keeps the native window alive through teardown.
+    pub fn for_window(window: Arc<winit::window::Window>) -> Result<Self, RenderError> {
+        let size = window.inner_size();
+        let extent = Extent {
+            width: size.width,
+            height: size.height,
+        };
+        Self::start(
+            move || {
+                let instance = gpu::native_instance();
+                let surface = instance.create_surface(Arc::clone(&window))?;
+                Ok((instance, surface, Some(window)))
+            },
+            extent,
+        )
+    }
+
     /// `surface` must be created from an owned, live native window target, so
     /// its `'static` lifetime is genuine. Window lifetime is managed by wgpu.
     pub fn spawn(
@@ -67,10 +118,25 @@ impl RenderWorker {
         surface: wgpu::Surface<'static>,
         extent: Extent,
     ) -> Result<Self, RenderError> {
+        Self::start(move || Ok((instance, surface, None)), extent)
+    }
+
+    fn start(
+        create: impl FnOnce() -> Result<
+            (
+                wgpu::Instance,
+                wgpu::Surface<'static>,
+                Option<Arc<winit::window::Window>>,
+            ),
+            RenderError,
+        > + Send
+        + 'static,
+        extent: Extent,
+    ) -> Result<Self, RenderError> {
         let (sender, receiver) = mpsc::sync_channel(8);
         let (events, event_receiver) = mpsc::sync_channel(8);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
+        let signals = Arc::new(WorkerSignals::default());
+        let worker_signals = Arc::clone(&signals);
         let thread = std::thread::Builder::new()
             .name("ioncore-gpu".into())
             .spawn(move || {
@@ -86,14 +152,19 @@ impl RenderWorker {
                 };
                 // block_on occurs exclusively on this dedicated worker, never on
                 // the OS/CEF event loop or network runtime.
-                let result = runtime.block_on(run(
-                    instance,
-                    surface,
-                    extent,
-                    receiver,
-                    &events,
-                    &worker_stop,
-                ));
+                let result = match create() {
+                    Ok((instance, surface, window)) => runtime.block_on(run(
+                        instance,
+                        surface,
+                        window,
+                        extent,
+                        receiver,
+                        &events,
+                        &worker_signals,
+                    )),
+                    Err(error) => Err(error),
+                };
+                worker_signals.import_epoch.store(0, Ordering::Release);
                 if let Err(error) = result {
                     tracing::error!(%error, "render worker stopped");
                     let _ = events.try_send(Event::Failed(error.to_string()));
@@ -101,7 +172,7 @@ impl RenderWorker {
                 let _ = events.try_send(Event::Stopped);
             })?;
         Ok(Self {
-            handle: RenderHandle { sender, stop },
+            handle: RenderHandle { sender, signals },
             events: event_receiver,
             thread,
         })
@@ -161,24 +232,66 @@ async fn configure(
 async fn run(
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
+    window: Option<Arc<winit::window::Window>>,
     extent: Extent,
     commands: Receiver<Command>,
     events: &SyncSender<Event>,
-    stop: &AtomicBool,
+    signals: &WorkerSignals,
 ) -> Result<(), RenderError> {
     let mut gpu = Gpu::request(&instance, Some(&surface)).await?;
     let mut recovery = Recovery::new(extent);
-    let mut compositor = None;
+    let mut compositor: Option<Compositor> = None;
+    let mut pending: Vec<PendingCopy> = Vec::with_capacity(3);
+    let reaper = CopyReaper::new()?;
+    let mut gate = FrameGate::new();
+    signals.import_epoch.store(gate.epoch(), Ordering::Release);
+    let mut source: Option<wgpu::Texture> = None;
     let mut redraw = true;
     let _ = events.try_send(Event::Initialized);
+    let _ = events.try_send(Event::ImportEpoch {
+        device_epoch: gate.epoch(),
+    });
 
-    while !stop.load(Ordering::Acquire) {
+    while !signals.stop.load(Ordering::Acquire) {
         match commands.recv_timeout(Duration::from_millis(16)) {
             Ok(Command::Resize(extent)) => {
                 recovery.resize(extent);
                 redraw = true;
             }
             Ok(Command::Redraw) => redraw = true,
+            Ok(Command::Frame(frame)) => {
+                accept_frame(frame, &gpu, &reaper, &mut gate, &mut pending)
+            }
+            Ok(Command::BeginFrameSession {
+                session,
+                device_epoch,
+            }) => {
+                let previous = gate.session();
+                if gate.register(session, device_epoch) && previous != Some(session) {
+                    source = None;
+                    pending.clear();
+                    redraw = true;
+                }
+            }
+            Ok(Command::EndFrameSession {
+                session,
+                device_epoch,
+            }) => {
+                if gate.disconnect(session, device_epoch) {
+                    source = None;
+                    pending.clear();
+                    redraw = true;
+                }
+            }
+            #[cfg(debug_assertions)]
+            Ok(Command::DiagnoseSurfaceLoss { outdated }) => {
+                recovery.surface_error(&if outdated {
+                    wgpu::SurfaceError::Outdated
+                } else {
+                    wgpu::SurfaceError::Lost
+                });
+                redraw = true;
+            }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -191,10 +304,65 @@ async fn run(
                     redraw = true;
                 }
                 Ok(Command::Redraw) => redraw = true,
+                Ok(Command::Frame(frame)) => {
+                    accept_frame(frame, &gpu, &reaper, &mut gate, &mut pending)
+                }
+                Ok(Command::BeginFrameSession {
+                    session,
+                    device_epoch,
+                }) => {
+                    let previous = gate.session();
+                    if gate.register(session, device_epoch) && previous != Some(session) {
+                        source = None;
+                        pending.clear();
+                        redraw = true;
+                    }
+                }
+                Ok(Command::EndFrameSession {
+                    session,
+                    device_epoch,
+                }) => {
+                    if gate.disconnect(session, device_epoch) {
+                        source = None;
+                        pending.clear();
+                        redraw = true;
+                    }
+                }
+                #[cfg(debug_assertions)]
+                Ok(Command::DiagnoseSurfaceLoss { outdated }) => {
+                    recovery.surface_error(&if outdated {
+                        wgpu::SurfaceError::Outdated
+                    } else {
+                        wgpu::SurfaceError::Lost
+                    });
+                    redraw = true;
+                }
                 Err(_) => break,
             }
         }
         let _ = gpu.device.poll(wgpu::PollType::Poll);
+        // Completion/release does not depend on a configured surface. A hidden
+        // or zero-extent window must not pin a finished Chromium capture slot.
+        {
+            let mut index = 0;
+            while index < pending.len() {
+                let key = pending[index].key();
+                match pending[index].poll() {
+                    Ok(Some(texture)) => {
+                        if gate.display(key) {
+                            source = Some(texture);
+                        }
+                        pending.remove(index);
+                        redraw = true;
+                    }
+                    Ok(None) => index += 1,
+                    Err(error) => {
+                        tracing::error!(%error, "native copy failed; frame quarantined");
+                        pending.remove(index);
+                    }
+                }
+            }
+        }
         match gpu.fault() {
             Some(Fault::OutOfMemory) => {
                 return Err(RenderError::Validation("GPU allocation exhausted".into()));
@@ -207,6 +375,10 @@ async fn run(
             Some(Fault::DeviceLost) => {
                 recovery.device_lost();
                 compositor = None;
+                source = None;
+                pending.clear();
+                gate.invalidate();
+                signals.import_epoch.store(0, Ordering::Release);
             }
             None => {}
         }
@@ -214,9 +386,20 @@ async fn run(
             Action::Stop => return Err(RenderError::RecoveryExhausted),
             Action::RecreateDevice => {
                 compositor = None;
+                source = None;
+                pending.clear();
+                gate.invalidate();
+                signals.import_epoch.store(0, Ordering::Release);
                 match Gpu::request(&instance, Some(&surface)).await {
                     Ok(replacement) => {
                         gpu = replacement;
+                        let epoch = gate
+                            .replace_device()
+                            .ok_or_else(|| RenderError::Native("device epoch exhausted".into()))?;
+                        signals.import_epoch.store(epoch, Ordering::Release);
+                        let _ = events.try_send(Event::ImportEpoch {
+                            device_epoch: epoch,
+                        });
                         // Do not reset the failure budget until a frame is
                         // presented by the replacement device.
                         match configure(&surface, &gpu, recovery.extent()).await {
@@ -282,13 +465,21 @@ async fn run(
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("ioncore frame"),
                 });
-            // Content bindings are intentionally absent until native CEF frame
-            // leases and their GPU synchronization have been implemented.
-            compositor.encode(&mut encoder, &view, None);
+            let binding = source.as_ref().map(|texture| {
+                compositor.bind_source(&gpu.device, &texture.create_view(&Default::default()))
+            });
+            compositor.encode(&mut encoder, &view, binding.as_ref());
             gpu.queue.submit([encoder.finish()]);
             let suboptimal = frame.suboptimal;
+            if let Some(window) = window.as_ref() {
+                window.pre_present_notify();
+            }
             frame.present();
             recovery.presented();
+            let _ = events.try_send(Event::Presented {
+                extent: recovery.extent(),
+                generation: recovery.generation(),
+            });
             redraw = false;
             if suboptimal {
                 recovery.surface_error(&wgpu::SurfaceError::Outdated);
@@ -296,6 +487,23 @@ async fn run(
         }
     }
     Ok(())
+}
+
+fn accept_frame(
+    frame: NativeFrame,
+    gpu: &Gpu,
+    reaper: &CopyReaper,
+    gate: &mut FrameGate,
+    pending: &mut Vec<PendingCopy>,
+) {
+    if pending.len() >= 3 || !gate.accept(frame.key()) {
+        return;
+    } // Unsubmitted lease drops as Unused.
+    match reaper.import(frame, gpu) {
+        Ok(Some(copy)) => pending.push(copy),
+        Ok(None) => {}
+        Err(error) => tracing::error!(%error, "native frame import rejected"),
+    }
 }
 
 /// Headless initialization for real-driver diagnostics, on a non-UI thread.

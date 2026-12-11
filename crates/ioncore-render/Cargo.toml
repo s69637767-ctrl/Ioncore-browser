@@ -11,6 +11,16 @@ wgpu = { version = "=28.0.0", default-features = false, features = ["std", "park
 tokio = { version = "1.48", features = ["rt", "time"] }
 thiserror = "2.0"
 tracing.workspace = true
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "=0.38.0"
+wgpu-hal = { version = "=28.0.1", features = ["vulkan"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
+wgpu-hal = { version = "=28.0.1", features = ["dx12"] }
 
 [lints]
 workspace = true

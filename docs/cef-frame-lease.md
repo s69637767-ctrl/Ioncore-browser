@@ -3,6 +3,12 @@
 Статус: проект расширения CEF; upstream CEF этого протокола не предоставляет.
 Этот документ не является реализованным zero-copy adapter.
 
+Реализована consumer-часть в `ioncore-render`: состояния FrameLease,
+ограничение in-flight imports, native fences и GPU copy. Linux-путь проверен
+с синтетическим Vulkan producer. Это не продлевает время жизни буфера CEF:
+producer extension и перечисленные ниже критерии приёмки остаются обязательны.
+Текущие результаты и команды проверок: [status.md](status.md).
+
 ## Причина
 
 Callback `OnAcceleratedPaint` на CEF UI thread получает поверхность из пула.

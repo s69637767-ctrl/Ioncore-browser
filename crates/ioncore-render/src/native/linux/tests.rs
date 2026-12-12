@@ -1,5 +1,6 @@
 //! Real-driver acceptance fixture. The producer clears an exportable image on
-//! GPU, releases it to FOREIGN_EXT and exports a readiness sync_file. CPU
+//! GPU on a separate VkDevice, releases it to EXTERNAL or FOREIGN_EXT and
+//! exports a readiness sync_file. CPU
 //! readback exists only here, after composition, to verify the resulting pixels.
 use std::{
     os::fd::FromRawFd,
@@ -16,11 +17,24 @@ use crate::{
 #[test]
 #[ignore = "requires a hardware Vulkan GPU with DMA-BUF/modifier/sync_file interop"]
 fn dma_buf_gpu_copy_preserves_pixels_and_holds_lease() -> Result<(), Box<dyn std::error::Error>> {
+    pixel_fixture(ExternalOwner::Foreign)
+}
+
+#[test]
+#[ignore = "requires a hardware Vulkan GPU with DMA-BUF/modifier/sync_file interop"]
+fn external_dma_buf_copy_preserves_pixels_and_holds_lease() -> Result<(), Box<dyn std::error::Error>>
+{
+    pixel_fixture(ExternalOwner::External)
+}
+
+fn pixel_fixture(owner: ExternalOwner) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     runtime.block_on(async {
         let instance = crate::gpu::native_instance();
         let gpu = Gpu::request(&instance, None).await?;
-        let (_producer, descriptor) = producer(&gpu)?;
+        let producer_gpu = Gpu::request(&instance, None).await?;
+        assert_distinct_devices(&producer_gpu, &gpu)?;
+        let (_producer, descriptor) = producer(&producer_gpu, owner)?;
         let key = FrameKey {
             session: 1,
             generation: 1,
@@ -29,7 +43,7 @@ fn dma_buf_gpu_copy_preserves_pixels_and_holds_lease() -> Result<(), Box<dyn std
         let pool = LeasePool::new(1);
         let (lease, mut receipt) = pool.try_acquire(key).ok_or("missing lease slot")?;
         // SAFETY: fixture retains the original image, writes only once, exports
-        // from this adapter with the documented FOREIGN_EXT/GENERAL state, and
+        // from this adapter with the declared external ownership/GENERAL state, and
         // provides a real readiness sync_file from the producer submission.
         let frame = unsafe { DmaBufFrame::from_retained(descriptor, lease) };
         let reaper = CopyReaper::new()?;
@@ -110,7 +124,7 @@ fn dma_buf_gpu_copy_preserves_pixels_and_holds_lease() -> Result<(), Box<dyn std
         }
         drop(data);
         readback.unmap();
-        if gpu.fault().is_some() {
+        if gpu.fault().is_some() || producer_gpu.fault().is_some() {
             return Err("GPU validation fault during import fixture".into());
         }
         Ok(())
@@ -126,15 +140,28 @@ struct Producer {
 #[ignore = "requires hardware DMA-BUF/modifier/sync_file interop; performs 64 cancelled imports"]
 fn cancelled_imports_reclaim_leases_after_native_fences() -> Result<(), Box<dyn std::error::Error>>
 {
+    cancellation_fixture(ExternalOwner::Foreign)
+}
+
+#[test]
+#[ignore = "requires hardware DMA-BUF/modifier/sync_file interop; performs 64 cancelled imports"]
+fn cancelled_external_imports_reclaim_leases_after_native_fences()
+-> Result<(), Box<dyn std::error::Error>> {
+    cancellation_fixture(ExternalOwner::External)
+}
+
+fn cancellation_fixture(owner: ExternalOwner) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     runtime.block_on(async {
         let instance = crate::gpu::native_instance();
         let gpu = Gpu::request(&instance, None).await?;
+        let producer_gpu = Gpu::request(&instance, None).await?;
+        assert_distinct_devices(&producer_gpu, &gpu)?;
         let reaper = CopyReaper::new()?;
         let pool = LeasePool::new(1);
         let mut initial_fds = None;
         for frame_id in 1..=64 {
-            let (producer, descriptor) = producer(&gpu)?;
+            let (producer, descriptor) = producer(&producer_gpu, owner)?;
             let key = FrameKey {
                 session: 1,
                 generation: 1,
@@ -167,7 +194,7 @@ fn cancelled_imports_reclaim_leases_after_native_fences() -> Result<(), Box<dyn 
             Some(std::fs::read_dir("/proc/self/fd")?.count()),
             initial_fds
         );
-        if gpu.fault().is_some() {
+        if gpu.fault().is_some() || producer_gpu.fault().is_some() {
             return Err("GPU fault during cancellation soak".into());
         }
         Ok(())
@@ -190,7 +217,21 @@ impl Drop for Producer {
     }
 }
 
-fn producer(gpu: &Gpu) -> Result<(Producer, DmaBufDescriptor), RenderError> {
+fn assert_distinct_devices(producer: &Gpu, consumer: &Gpu) -> Result<(), RenderError> {
+    // SAFETY: both guards only inspect the raw identity of live devices.
+    let producer = unsafe { producer.device.as_hal::<wgpu_hal::api::Vulkan>() }
+        .ok_or_else(|| native("Vulkan producer required"))?;
+    // SAFETY: both guards only inspect the raw identity of live devices.
+    let consumer = unsafe { consumer.device.as_hal::<wgpu_hal::api::Vulkan>() }
+        .ok_or_else(|| native("Vulkan consumer required"))?;
+    assert_ne!(
+        producer.raw_device().handle(),
+        consumer.raw_device().handle()
+    );
+    Ok(())
+}
+
+fn producer(gpu: &Gpu, owner: ExternalOwner) -> Result<(Producer, DmaBufDescriptor), RenderError> {
     // SAFETY: scoped guard on a live adapter/device, sole submission thread.
     let hal = unsafe { gpu.device.as_hal::<wgpu_hal::api::Vulkan>() }
         .ok_or_else(|| native("Vulkan required"))?;
@@ -368,7 +409,7 @@ fn producer(gpu: &Gpu) -> Result<(Producer, DmaBufDescriptor), RenderError> {
         .old_layout(vk::ImageLayout::GENERAL)
         .new_layout(vk::ImageLayout::GENERAL)
         .src_queue_family_index(family)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+        .dst_queue_family_index(owner.queue_family())
         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
     // SAFETY: first use initializes all texels, then releases to the consumer's
     // documented external layout/ownership; semaphore follows these commands.
@@ -453,6 +494,7 @@ fn producer(gpu: &Gpu) -> Result<(Producer, DmaBufDescriptor), RenderError> {
             size: layout.size,
         }],
         ready_sync_file: ready,
+        owner,
     };
     Ok((producer, descriptor))
 }

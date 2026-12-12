@@ -61,6 +61,10 @@ sequence, не оставляет кадры в бесконечном ожид�
 Linux: нужен импорт DMA-BUF с DRM modifiers и подтверждённой синхронизацией
 producer/consumer через sync_file или external semaphore. Список extensions
 проверяется при создании Vulkan device; сам FD не является fence.
+Дескриптор сообщает фактический внешний queue family (`EXTERNAL` либо
+`FOREIGN_EXT`); consumer возвращает ownership тому же family после копирования.
+Producer обязан экспортировать изображение в layout `GENERAL` и сигналить
+readiness только после записей и release barrier.
 
 Windows: нужен NT shared resource, совместимый с D3D12 и тем же адаптером,
 и shared fence. D3D11 keyed mutex нельзя считать D3D12 fence. Ресурс

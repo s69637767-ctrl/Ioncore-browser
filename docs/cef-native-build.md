@@ -118,10 +118,22 @@ Destroy/Stop capturer не подтверждает завершение вне�
 `ui/ozone/platform/wayland/gpu/vulkan_implementation_wayland.cc` и
 `ui/ozone/platform/drm/gpu/vulkan_implementation_gbm.cc` используют
 `VK_QUEUE_FAMILY_FOREIGN_EXT`; `ui/ozone/platform/x11/vulkan_implementation_x11.cc`
-использует `VK_QUEUE_FAMILY_EXTERNAL`. Consumer сейчас требует
-`FOREIGN_EXT/GENERAL`. Нельзя включать X11 producer по одному факту получения
-DMA-BUF и sync_file: нужно явно согласовать queue family и фактический layout
-после записи capture, проверив соответствующие release/acquire barriers.
+использует `VK_QUEUE_FAMILY_EXTERNAL`. Дескриптор consumer явно задаёт
+`ExternalOwner::External` либо `ExternalOwner::Foreign`; acquire/release barriers
+используют именно это значение. Layout остаётся `GENERAL`. Producer должен
+сообщать фактический ownership, а не выводить его только из оконной системы.
+Нельзя включать CEF producer по одному факту получения DMA-BUF и sync_file:
+нужно также подтвердить layout после записи capture.
+
+Проверен и закреплённый Chromium DEPS commit Skia
+`da51f0d60ea2b14e845a823dc11b405dbeef42d8`:
+`src/gpu/ganesh/vk/GrVkGpu.cpp::set_layout_and_queue_from_mutable_state()`
+трактует `VK_IMAGE_LAYOUT_UNDEFINED` в requested end state как сохранение
+текущего layout, а не переход в `GENERAL`.
+`GrVkImage::setImageLayoutAndQueueIndex()` записывает этот layout в реальный
+release barrier. Поэтому текущий end state Chromium не доказывает требуемый
+`GENERAL`: расширение должно явно задавать его для retained capture до
+сигнализации readiness. Подмена enum только в передаваемом дескрипторе некорректна.
 
 На Windows уже есть `gfx::D3DSharedFence` в `ui/gfx/win/d3d_shared_fence.*`:
 он создаёт `ID3D11Fence` с `D3D11_FENCE_FLAG_SHARED`, экспортирует NT handle/value

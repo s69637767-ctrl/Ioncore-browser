@@ -90,15 +90,20 @@ Wayland учитывает размер, синхронно возвращённ
 cargo test -p ioncore-render --locked native::linux::tests -- --ignored --test-threads=1
 ```
 
-Оба теста прошли на указанной GPU. Первый проверяет GPU producer → DMA-BUF /
+Четыре теста прошли на указанной GPU. Pixel fixture проверяет GPU producer → DMA-BUF /
 sync_file → native GPU copy → wgpu shader, сверяет каждый пиксель результата
 и release после fence. CPU readback есть только в проверке результата теста.
-Второй отменяет 64 импорта, дожидается native completion и освобождения lease;
-число открытых FD после прогрева не увеличилось. Это синтетический Vulkan
+Cancellation fixture отменяет 64 импорта, дожидается native completion и
+освобождения lease; число открытых FD после прогрева не увеличилось. Оба fixture
+выполняются отдельно для ownership `EXTERNAL` и `FOREIGN_EXT`, всего 128 отмен.
+Producer и consumer используют разные `VkDevice` на том же DRM render node;
+тест явно проверяет различие устройств. Дескриптор содержит `ExternalOwner`,
+который определяет acquire/release queue family; layout остаётся `GENERAL`.
+Это синтетический Vulkan
 producer, а не CEF, и ограниченная проверка ресурсов, а не длительный memory soak.
 
 Дополнительная проверка с Khronos validation layer 1.4.363, включая core и
-synchronization validation, прошла для обоих тестов без ошибок и предупреждений.
+synchronization validation, прошла для всех четырёх тестов без ошибок и предупреждений.
 Она выявила и позволила исправить ненулевой `pPlaneLayouts[].size` при импорте
 DRM modifier (`size-02267`) и недопустимые layout decorations SPIR-V (`10684`),
 генерируемые Naga 28 для локальных массива и структуры в vertex shader.

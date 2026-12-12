@@ -86,6 +86,24 @@ pub struct Plane {
     pub size: u64,
 }
 
+/// Queue family used by the producer's release barrier. The trusted producer
+/// must report its actual Vulkan ownership transfer; the window system alone
+/// is insufficient to infer it. No arbitrary queue indices cross this API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalOwner {
+    External,
+    Foreign,
+}
+
+impl ExternalOwner {
+    fn queue_family(self) -> u32 {
+        match self {
+            Self::External => vk::QUEUE_FAMILY_EXTERNAL,
+            Self::Foreign => vk::QUEUE_FAMILY_FOREIGN_EXT,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DmaBufDescriptor {
     pub adapter: DrmDevice,
@@ -94,6 +112,7 @@ pub struct DmaBufDescriptor {
     pub modifier: u64,
     pub planes: Vec<Plane>,
     pub ready_sync_file: OwnedFd,
+    pub owner: ExternalOwner,
 }
 
 #[derive(Debug)]
@@ -110,8 +129,8 @@ impl DmaBufFrame {
     /// A trusted CEF producer must retain the original capture buffer until its
     /// matching ProducerReceipt permits release. Descriptors describe that
     /// exact image, in sRGB, on the stated DRM render node, exported in GENERAL
-    /// layout with ownership FOREIGN_EXT. ready_sync_file must signal after
-    /// all producer writes and ownership release, on all producer queues.
+    /// layout with the declared External/Foreign ownership. ready_sync_file must
+    /// signal after all producer writes and ownership release, on all producer queues.
     pub unsafe fn from_retained(descriptor: DmaBufDescriptor, lease: FrameLease) -> Self {
         Self { descriptor, lease }
     }
@@ -301,7 +320,7 @@ impl DmaBufFrame {
             .subresource_range(range)
             .old_layout(vk::ImageLayout::GENERAL)
             .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .src_queue_family_index(descriptor.owner.queue_family())
             .dst_queue_family_index(family)
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
@@ -311,7 +330,7 @@ impl DmaBufFrame {
             .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
             .new_layout(vk::ImageLayout::GENERAL)
             .src_queue_family_index(family)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+            .dst_queue_family_index(descriptor.owner.queue_family())
             .src_access_mask(vk::AccessFlags::TRANSFER_READ)
             .dst_access_mask(vk::AccessFlags::empty());
         let layers = vk::ImageSubresourceLayers::default()
@@ -488,7 +507,7 @@ impl PendingCopy {
             return Ok(None);
         }
         if let Some(lease) = self.lease.take() {
-            // SAFETY: successful native fence proves the copy and FOREIGN_EXT
+            // SAFETY: successful native fence proves the copy and external
             // release completed. Later rendering uses only the owned texture.
             unsafe {
                 lease.complete();

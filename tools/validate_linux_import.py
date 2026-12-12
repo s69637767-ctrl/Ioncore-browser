@@ -19,6 +19,8 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 TESTS = (
     "cancelled_imports_reclaim_leases_after_native_fences",
     "dma_buf_gpu_copy_preserves_pixels_and_holds_lease",
+    "cancelled_external_imports_reclaim_leases_after_native_fences",
+    "external_dma_buf_copy_preserves_pixels_and_holds_lease",
 )
 
 
@@ -83,7 +85,7 @@ def main():
             if "1 passed; 0 failed" not in tests:
                 print(f"Expected hardware acceptance test to run: {test}", file=sys.stderr)
                 return 1
-        print("Both hardware import tests passed with no Vulkan validation errors or warnings.")
+        print(f"All {len(TESTS)} hardware import tests passed with no Vulkan validation errors or warnings.")
         return 0
     except (OSError, ValueError) as error:
         print(f"Hardware validation failed: {error}", file=sys.stderr)

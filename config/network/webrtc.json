@@ -1,0 +1,9 @@
+{
+  "peer_connection": "deny",
+  "ice_servers": [],
+  "allow_stun": false,
+  "allow_turn_udp": false,
+  "allow_turn_tcp": false,
+  "allow_turn_tls": false,
+  "enforcement_required": "trusted Chromium PeerConnection creation hook before network access"
+}

@@ -1,0 +1,20 @@
+[package]
+name = "ioncore-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+sqlite-vec = "=0.1.7"
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.48", features = ["rt", "macros"] }
+
+[lints]
+workspace = true

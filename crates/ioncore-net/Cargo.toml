@@ -1,0 +1,18 @@
+[package]
+name = "ioncore-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "https-ring", "webpki-roots"] }
+tokio = { version = "1.48", features = ["net", "time", "sync"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+tokio = { version = "1.48", features = ["macros", "rt", "net", "time", "io-util"] }
+
+[lints]
+workspace = true

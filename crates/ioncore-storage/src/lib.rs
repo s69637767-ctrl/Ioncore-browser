@@ -1,0 +1,402 @@
+//! Single-owner SQLite worker. All SQLite I/O runs on a dedicated OS thread;
+//! cloneable handles submit to a bounded queue without blocking the UI. WAL
+//! NORMAL preserves consistency but can lose recent commits on power failure.
+
+use rusqlite::{Connection, TransactionBehavior, params};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{OnceLock, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("SQLite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("storage worker: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid input: {0}")]
+    Invalid(&'static str),
+    #[error("storage queue is full")]
+    Busy,
+    #[error("storage worker has stopped")]
+    Closed,
+    #[error("unsupported schema version or embedding dimension")]
+    Schema,
+    #[error("WAL could not be enabled")]
+    Wal,
+}
+pub type Result<T> = std::result::Result<T, StorageError>;
+const MAX_EMBEDDING_DIMENSIONS: usize = 4096;
+
+fn validate_page(page: &Page) -> Result<()> {
+    if page.url.is_empty()
+        || page.url.len() > 8192
+        || page.title.len() > 65536
+        || page.body.len() > 4 * 1024 * 1024
+    {
+        return Err(StorageError::Invalid("page exceeds content limits"));
+    }
+    Ok(())
+}
+
+fn validate_vector(vector: Option<&[f32]>, dimensions: usize) -> Result<()> {
+    if let Some(vector) = vector
+        && (vector.len() != dimensions || vector.iter().any(|value| !value.is_finite()))
+    {
+        return Err(StorageError::Invalid(
+            "embedding has wrong dimension or non-finite values",
+        ));
+    }
+    Ok(())
+}
+
+/// Content supplied by a trusted history/permission policy; private browsing
+/// and origin filtering must happen before submission to this worker.
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub url: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Visit {
+    pub page_id: i64,
+    pub visited_at: i64,
+}
+#[derive(Debug, Clone)]
+pub struct Bookmark {
+    pub page_id: i64,
+    pub label: String,
+    pub created_at: i64,
+}
+
+// The extension's C entry point is process-static. Register once before any
+// worker opens a connection; never unregister while connections may exist.
+fn register_vec() -> Result<()> {
+    static REGISTERED: OnceLock<i32> = OnceLock::new();
+    let code = *REGISTERED.get_or_init(|| {
+        // SAFETY: sqlite-vec exposes its SQLite extension entry point with an
+        // erased Rust signature. The actual C ABI is SQLite's auto-extension
+        // ABI (db, error**, api*), as required by sqlite3_auto_extension.
+        unsafe {
+            let init = std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(
+                    *mut rusqlite::ffi::sqlite3,
+                    *mut *mut std::ffi::c_char,
+                    *const rusqlite::ffi::sqlite3_api_routines,
+                ) -> std::ffi::c_int,
+            >(sqlite_vec::sqlite3_vec_init);
+            rusqlite::ffi::sqlite3_auto_extension(Some(init))
+        }
+    });
+    if code != rusqlite::ffi::SQLITE_OK {
+        return Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        )));
+    }
+    Ok(())
+}
+
+struct Database {
+    connection: Connection,
+    dimensions: usize,
+}
+impl Database {
+    fn open(path: &Path, dimensions: usize) -> Result<Self> {
+        if !(1..=MAX_EMBEDDING_DIMENSIONS).contains(&dimensions) {
+            return Err(StorageError::Invalid(
+                "embedding dimension must be 1..=4096",
+            ));
+        }
+        register_vec()?;
+        let mut connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(3))?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > 1 {
+            return Err(StorageError::Schema);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mode: String = loop {
+            match connection.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)) {
+                Ok(mode) => break mode,
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if matches!(
+                        error.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && Instant::now() < deadline =>
+                {
+                    // journal_mode changes do not reliably honor busy_timeout.
+                    // This runs only on the dedicated storage worker.
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(StorageError::Wal);
+        }
+        connection.execute_batch(
+            "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=1000;",
+        )?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Re-read after acquiring the migration lock: another opener may have
+        // created the schema between our initial version check and BEGIN.
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > 1 {
+            return Err(StorageError::Schema);
+        }
+        if version == 0 {
+            tx.execute_batch("CREATE TABLE storage_meta(id INTEGER PRIMARY KEY CHECK(id=1), dimensions INTEGER NOT NULL);
+                CREATE TABLE pages(id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL, body TEXT NOT NULL);
+                CREATE TABLE history(id INTEGER PRIMARY KEY, page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE, visited_at INTEGER NOT NULL);
+                CREATE INDEX history_recent ON history(visited_at DESC);
+                CREATE TABLE bookmarks(page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, label TEXT NOT NULL, created_at INTEGER NOT NULL);
+                CREATE VIRTUAL TABLE pages_fts USING fts5(title, body, content='pages', content_rowid='id', tokenize='unicode61');
+                CREATE TRIGGER pages_ai AFTER INSERT ON pages BEGIN INSERT INTO pages_fts(rowid,title,body) VALUES(new.id,new.title,new.body); END;
+                CREATE TRIGGER pages_ad AFTER DELETE ON pages BEGIN INSERT INTO pages_fts(pages_fts,rowid,title,body) VALUES('delete',old.id,old.title,old.body); DELETE FROM page_vectors WHERE rowid=old.id; END;
+                CREATE TRIGGER pages_au AFTER UPDATE ON pages BEGIN INSERT INTO pages_fts(pages_fts,rowid,title,body) VALUES('delete',old.id,old.title,old.body); INSERT INTO pages_fts(rowid,title,body) VALUES(new.id,new.title,new.body); DELETE FROM page_vectors WHERE rowid=old.id; END;")?;
+            // Dimensions are range-checked integers; no caller SQL enters DDL.
+            tx.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE page_vectors USING vec0(embedding float[{dimensions}]);"
+            ))?;
+            tx.execute("INSERT INTO storage_meta VALUES(1,?1)", [dimensions as i64])?;
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        let stored: i64 = tx.query_row(
+            "SELECT dimensions FROM storage_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if stored != dimensions as i64 {
+            return Err(StorageError::Schema);
+        }
+        tx.commit()?;
+        Ok(Self {
+            connection,
+            dimensions,
+        })
+    }
+
+    fn embedding(&self, vector: &[f32]) -> Result<Vec<u8>> {
+        validate_vector(Some(vector), self.dimensions)?;
+        Ok(vector.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
+    fn visit(&mut self, page: Page, at: i64, vector: Option<Vec<f32>>) -> Result<i64> {
+        validate_page(&page)?;
+        let vector = vector.as_deref().map(|v| self.embedding(v)).transpose()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id: i64 = tx.query_row("INSERT INTO pages(url,title,body) VALUES(?1,?2,?3) ON CONFLICT(url) DO UPDATE SET title=excluded.title,body=excluded.body RETURNING id", params![page.url,page.title,page.body], |row| row.get(0))?;
+        tx.execute(
+            "INSERT INTO history(page_id,visited_at) VALUES(?1,?2)",
+            params![id, at],
+        )?;
+        if let Some(vector) = vector {
+            tx.execute(
+                "INSERT INTO page_vectors(rowid,embedding) VALUES(?1,?2)",
+                params![id, vector],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn bookmark(&self, id: i64, label: &str, at: i64) -> Result<()> {
+        if label.len() > 65536 {
+            return Err(StorageError::Invalid("bookmark label too long"));
+        }
+        self.connection.execute("INSERT INTO bookmarks(page_id,label,created_at) VALUES(?1,?2,?3) ON CONFLICT(page_id) DO UPDATE SET label=excluded.label", params![id,label,at])?;
+        Ok(())
+    }
+
+    fn search(&self, text: &str, vector: Option<Vec<f32>>, limit: usize) -> Result<Vec<SearchHit>> {
+        if !(1..=100).contains(&limit) || text.len() > 4096 {
+            return Err(StorageError::Invalid("search limit/text exceeds bounds"));
+        }
+        let vector = vector.as_deref().map(|v| self.embedding(v)).transpose()?;
+        // Keep both ranking lists and hydrated rows in one WAL read snapshot,
+        // including when another process/connection is writing concurrently.
+        let snapshot = self.connection.unchecked_transaction()?;
+        let candidates = (limit * 4).min(400);
+        let mut rankings = Vec::new();
+        // Quote tokens so user punctuation/operators never become FTS syntax.
+        let query = text
+            .split_whitespace()
+            .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if !query.is_empty() {
+            let mut statement = snapshot.prepare("SELECT rowid FROM pages_fts WHERE pages_fts MATCH ?1 ORDER BY bm25(pages_fts),rowid LIMIT ?2")?;
+            rankings.push(
+                statement
+                    .query_map(params![query, candidates as i64], |row| row.get(0))?
+                    .collect::<std::result::Result<Vec<i64>, _>>()?,
+            );
+        }
+        if let Some(vector) = vector {
+            let mut statement = snapshot.prepare("SELECT rowid,distance FROM page_vectors WHERE embedding MATCH ?1 AND k=?2 ORDER BY distance")?;
+            let mut nearest = statement
+                .query_map(params![vector, candidates as i64], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            nearest.sort_by(|(a_id, a), (b_id, b)| a.total_cmp(b).then(a_id.cmp(b_id)));
+            rankings.push(nearest.into_iter().map(|(id, _)| id).collect());
+        }
+        let mut scores = HashMap::<i64, f64>::new();
+        for ranking in rankings {
+            for (rank, id) in ranking.into_iter().enumerate() {
+                *scores.entry(id).or_default() += 1.0 / (60.0 + (rank + 1) as f64);
+            }
+        }
+        let mut scores = scores.into_iter().collect::<Vec<_>>();
+        scores.sort_by(|(a_id, a), (b_id, b)| b.total_cmp(a).then(a_id.cmp(b_id)));
+        let mut statement = snapshot.prepare("SELECT url,title FROM pages WHERE id=?1")?;
+        scores
+            .into_iter()
+            .take(limit)
+            .map(|(id, score)| {
+                Ok(statement.query_row([id], |row| {
+                    Ok(SearchHit {
+                        id,
+                        url: row.get(0)?,
+                        title: row.get(1)?,
+                        score,
+                    })
+                })?)
+            })
+            .collect()
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut Database) + Send>;
+#[derive(Clone)]
+pub struct Storage {
+    sender: mpsc::SyncSender<Job>,
+    dimensions: usize,
+}
+
+impl Storage {
+    /// Opens/validates the database on its owner thread. Dropping the last handle
+    /// drains accepted jobs then closes SQLite; no blocking joins in UI Drop.
+    pub async fn open(path: PathBuf, dimensions: usize) -> Result<Self> {
+        if !(1..=MAX_EMBEDDING_DIMENSIONS).contains(&dimensions) {
+            return Err(StorageError::Invalid(
+                "embedding dimension must be 1..=4096",
+            ));
+        }
+        let (sender, receiver) = mpsc::sync_channel::<Job>(32);
+        let (ready, opened) = oneshot::channel();
+        thread::Builder::new()
+            .name("ioncore-storage".into())
+            .spawn(move || match Database::open(&path, dimensions) {
+                Ok(mut db) => {
+                    if ready.send(Ok(())).is_err() {
+                        return;
+                    }
+                    for job in receiver {
+                        job(&mut db);
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            })?;
+        opened.await.map_err(|_| StorageError::Closed)??;
+        Ok(Self { sender, dimensions })
+    }
+
+    async fn call<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (sender, receiver) = oneshot::channel();
+        self.sender
+            .try_send(Box::new(move |db| {
+                let _ = sender.send(operation(db));
+            }))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => StorageError::Busy,
+                mpsc::TrySendError::Disconnected(_) => StorageError::Closed,
+            })?;
+        receiver.await.map_err(|_| StorageError::Closed)?
+    }
+
+    pub async fn record_visit(&self, page: Page, at: i64, vector: Option<Vec<f32>>) -> Result<i64> {
+        validate_page(&page)?;
+        validate_vector(vector.as_deref(), self.dimensions)?;
+        self.call(move |db| db.visit(page, at, vector)).await
+    }
+    pub async fn bookmark(&self, id: i64, label: String, at: i64) -> Result<()> {
+        if label.len() > 65536 {
+            return Err(StorageError::Invalid("bookmark label too long"));
+        }
+        self.call(move |db| db.bookmark(id, &label, at)).await
+    }
+    pub async fn search(
+        &self,
+        text: String,
+        vector: Option<Vec<f32>>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        if !(1..=100).contains(&limit) || text.len() > 4096 {
+            return Err(StorageError::Invalid("search limit/text exceeds bounds"));
+        }
+        validate_vector(vector.as_deref(), self.dimensions)?;
+        self.call(move |db| db.search(&text, vector, limit)).await
+    }
+    pub async fn recent_visits(&self, limit: usize) -> Result<Vec<Visit>> {
+        self.call(move |db| {
+            if !(1..=1000).contains(&limit) { return Err(StorageError::Invalid("history limit must be 1..=1000")); }
+            Ok(db.connection.prepare("SELECT page_id,visited_at FROM history ORDER BY visited_at DESC,id DESC LIMIT ?1")?.query_map([limit as i64], |row| Ok(Visit { page_id: row.get(0)?, visited_at: row.get(1)? }))?.collect::<std::result::Result<_,_>>()?)
+        }).await
+    }
+    pub async fn bookmarks(&self, limit: usize) -> Result<Vec<Bookmark>> {
+        self.call(move |db| {
+            if !(1..=1000).contains(&limit) { return Err(StorageError::Invalid("bookmark limit must be 1..=1000")); }
+            Ok(db.connection.prepare("SELECT page_id,label,created_at FROM bookmarks ORDER BY created_at DESC,page_id LIMIT ?1")?.query_map([limit as i64], |row| Ok(Bookmark { page_id: row.get(0)?, label: row.get(1)?, created_at: row.get(2)? }))?.collect::<std::result::Result<_,_>>()?)
+        }).await
+    }
+    pub async fn delete_page(&self, id: i64) -> Result<()> {
+        self.call(move |db| {
+            db.connection
+                .execute("DELETE FROM pages WHERE id=?1", [id])?;
+            Ok(())
+        })
+        .await
+    }
+    /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
+    /// reported; checkpointing never silently claims a fully flushed database.
+    pub async fn checkpoint(&self) -> Result<()> {
+        self.call(|db| {
+            let busy: i64 = db
+                .connection
+                .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))?;
+            if busy != 0 {
+                return Err(StorageError::Busy);
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;

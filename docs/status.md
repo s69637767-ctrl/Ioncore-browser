@@ -6,17 +6,35 @@
 | --- | --- | --- |
 | 1. Репозиторий | Workspace Rust 2024, lint policy, gitignore, CI Linux/Windows | Опубликован коммит f2d8c15; CI Linux и Windows прошёл |
 | 2. Графика | winit + Surface, GPU worker/compositor, FrameLease state machine, DMA-BUF/Vulkan и DXGI/DX12 consumer | Частичная реализация; Linux native import проверен на GPU, расширение producer CEF ещё отсутствует |
-| 3. Сеть / SQLite | Критерии изоляции описаны | Реализация не начата |
+| 3. Сеть / SQLite | Независимые ioncore-net и ioncore-storage: DoH, socket policy, WAL/FTS5/vec0/RRF | Реализованы модули; Chromium/OS enforcement и browser integration ещё не подключены |
 | 4. IPC / вкладки | Критерии изоляции описаны | Реализация не начата |
 | 5. AI / RAG | Критерии памяти и kill-switch описаны | Реализация не начата |
 | 6. UI / аудио | Критерии viewport и разрешений описаны | Реализация не начата |
 
 Бинарник создаёт нативное окно и swapchain, но не запускает Chromium. Безопасность
 сетевого стека, sandbox, изоляция моделей и zero-copy им не обеспечиваются.
-Этапы 3–6 не реализуются до разрешения обязательного этапа 2 в соответствии
-с заданным порядком. Публичный CEF не поддерживает описанный в
+По согласованному изменению порядка независимые модули этапа 3 реализуются
+параллельно с native-подготовкой этапа 2. Этапы 4–6 не начаты.
+Сеть описана в [network.md](network.md), БД — в [storage.md](storage.md).
+Публичный CEF не поддерживает описанный в
 [cef-frame-lease.md](cef-frame-lease.md) протокол; требуется расширение CEF /
 Chromium и отдельная проверка native interop на обеих платформах.
+
+## Независимые модули этапа 3
+
+`ioncore-net`: Hickory DoH-only с bootstrap IP/TLS name, без system resolver
+и plaintext fallback; Rust socket policy блокирует TCP/UDP 53 и стандартные
+STUN/TURN ports. `config/network/` содержит deployment templates для Linux/
+Windows и требуемую WebRTC deny policy, но не активное OS/Chromium enforcement.
+Live DoH smoke на Linux прошёл. Полный запрет TURN TCP/TLS на произвольном порту
+ещё требует доверенного Chromium hook и packet capture.
+
+`ioncore-storage`: отдельный bounded worker, bundled SQLite WAL/NORMAL,
+history/bookmarks, транзакционные FTS5/vec0 indexes и RRF. Проверены rollback,
+reopen, integrity, каскадное удаление и восстановление WAL после process exit
+без close/checkpoint. Пройдены девять тестов новых модулей (3 net, 5 storage
+unit, 1 subprocess recovery), а также workspace check/fmt/Clippy/tests на Linux.
+Browser integration, disk quota/privacy и проверки Windows ещё не завершены.
 
 ## Реализованная часть этапа 2
 

@@ -1,0 +1,202 @@
+use super::*;
+
+fn page(url: &str, text: &str) -> Page {
+    Page {
+        url: url.into(),
+        title: text.into(),
+        body: text.into(),
+    }
+}
+
+#[tokio::test]
+async fn hybrid_ranking_updates_and_deletions_are_consistent()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Storage::open(dir.path().join("browser.db"), 2).await?;
+    let lexical = db
+        .record_visit(page("https://a.test", "rust rust"), 10, Some(vec![10., 0.]))
+        .await?;
+    let both = db
+        .record_visit(
+            page("https://b.test", "rust browser"),
+            20,
+            Some(vec![0.1, 0.]),
+        )
+        .await?;
+    let semantic = db
+        .record_visit(page("https://c.test", "other"), 30, Some(vec![0., 0.]))
+        .await?;
+    let hits = db.search("rust".into(), Some(vec![0., 0.]), 3).await?;
+    // FTS: lexical,both; vector: semantic,both,lexical. RRF combines ranks,
+    // rather than comparing unrelated bm25 and Euclidean distance scales.
+    let hit = hits
+        .iter()
+        .find(|hit| hit.id == both)
+        .ok_or("missing hybrid hit")?;
+    assert!((hit.score - (1. / 62. + 1. / 62.)).abs() < 1e-9);
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().any(|hit| hit.id == semantic));
+    db.bookmark(both, "reading".into(), 40).await?;
+    assert_eq!(db.bookmarks(10).await?[0].page_id, both);
+    assert_eq!(db.recent_visits(10).await?[0].page_id, semantic);
+
+    // Replacing text invalidates an old embedding if no replacement is supplied.
+    db.record_visit(page("https://a.test", "changed"), 50, None)
+        .await?;
+    assert!(
+        db.search("rust".into(), None, 10)
+            .await?
+            .iter()
+            .all(|hit| hit.id != lexical)
+    );
+    assert!(
+        db.search(String::new(), Some(vec![0., 0.]), 10)
+            .await?
+            .iter()
+            .all(|hit| hit.id != lexical)
+    );
+    db.delete_page(both).await?;
+    assert!(db.bookmarks(10).await?.is_empty());
+    assert!(
+        db.recent_visits(10)
+            .await?
+            .iter()
+            .all(|v| v.page_id != both)
+    );
+    assert!(
+        db.search("rust".into(), Some(vec![0., 0.]), 10)
+            .await?
+            .iter()
+            .all(|hit| hit.id != both)
+    );
+    assert!(db.search("\" OR -*()".into(), None, 10).await?.is_empty());
+    db.checkpoint().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wal_reopen_and_invalid_vectors_preserve_transaction()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("browser.db");
+    let db = Storage::open(path.clone(), 2).await?;
+    let id = db
+        .record_visit(page("https://a.test", "original"), 10, Some(vec![1., 2.]))
+        .await?;
+    let rejected = db
+        .record_visit(
+            page("https://a.test", "changed"),
+            20,
+            Some(vec![f32::NAN, 0.]),
+        )
+        .await;
+    assert!(matches!(rejected, Err(StorageError::Invalid(_))));
+    assert_eq!(db.recent_visits(100).await?.len(), 1);
+    assert_eq!(db.search("original".into(), None, 10).await?[0].id, id);
+    assert!(db.search("test".into(), Some(vec![1.]), 10).await.is_err());
+    assert!(db.search("test".into(), None, 0).await.is_err());
+    // Reopen while the first worker is alive: committed WAL content is visible
+    // without a close/checkpoint and settings apply to each connection.
+    let reopened = Storage::open(path.clone(), 2).await?;
+    assert_eq!(reopened.recent_visits(100).await?.len(), 1);
+    reopened
+        .call(|db| {
+            let mode: String = db
+                .connection
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            let sync: i64 = db
+                .connection
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+            let integrity: String = db
+                .connection
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            let version: String = db
+                .connection
+                .query_row("SELECT vec_version()", [], |r| r.get(0))?;
+            assert_eq!(mode, "wal");
+            assert_eq!(sync, 1);
+            assert_eq!(integrity, "ok");
+            assert!(version.starts_with("v0.1.7"));
+            db.connection.execute(
+                "INSERT INTO pages_fts(pages_fts,rank) VALUES('integrity-check',1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+    assert!(matches!(
+        Storage::open(path, 3).await,
+        Err(StorageError::Schema)
+    ));
+    db.checkpoint().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_constraint_failure_rolls_back_page_and_indexes()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Storage::open(dir.path().join("browser.db"), 2).await?;
+    let id = db
+        .record_visit(page("https://a.test", "original"), 10, Some(vec![1., 2.]))
+        .await?;
+    db.call(|db| {
+        db.connection.execute_batch("CREATE TRIGGER fail_visit BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT,'test failure'); END;")?;
+        Ok(())
+    }).await?;
+    assert!(
+        db.record_visit(page("https://a.test", "changed"), 20, Some(vec![3., 4.]))
+            .await
+            .is_err()
+    );
+    assert_eq!(db.search("original".into(), None, 10).await?[0].id, id);
+    assert_eq!(
+        db.search(String::new(), Some(vec![1., 2.]), 10).await?[0].id,
+        id
+    );
+    assert_eq!(db.recent_visits(100).await?.len(), 1);
+    db.checkpoint().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_first_open_serializes_schema_migration()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("race.db");
+    let (left, right) = tokio::join!(Storage::open(path.clone(), 2), Storage::open(path, 2));
+    let left = left?;
+    let right = right?;
+    assert_eq!(
+        left.record_visit(page("https://left.test", "left"), 1, None)
+            .await?,
+        1
+    );
+    assert_eq!(
+        right
+            .record_visit(page("https://right.test", "right"), 2, None)
+            .await?,
+        2
+    );
+    assert_eq!(left.recent_visits(10).await?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn queue_is_bounded_and_closed_worker_is_reported() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let storage = Storage {
+        sender,
+        dimensions: 2,
+    };
+    assert!(storage.sender.try_send(Box::new(|_| {})).is_ok());
+    assert!(matches!(
+        storage.sender.try_send(Box::new(|_| {})),
+        Err(mpsc::TrySendError::Full(_))
+    ));
+    drop(receiver);
+    assert!(matches!(
+        storage.sender.try_send(Box::new(|_| {})),
+        Err(mpsc::TrySendError::Disconnected(_))
+    ));
+}

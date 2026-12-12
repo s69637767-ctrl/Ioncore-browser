@@ -1,0 +1,6 @@
+{
+  "DnsOverHttpsMode": "secure",
+  "DnsOverHttpsTemplates": "https://cloudflare-dns.com/dns-query{?dns}",
+  "BuiltInDnsClientEnabled": true,
+  "WebRtcIPHandling": "disable_non_proxied_udp"
+}

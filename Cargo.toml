@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ioncore", "crates/ioncore-render"]
+members = ["crates/ioncore", "crates/ioncore-render", "crates/ioncore-net", "crates/ioncore-storage"]
 resolver = "3"
 
 [workspace.package]

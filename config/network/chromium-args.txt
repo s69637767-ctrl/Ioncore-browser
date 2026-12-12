@@ -1,0 +1,4 @@
+# Inject before browser startup. Pinned resolver endpoint bootstrap avoids a
+# recursive lookup of cloudflare-dns.com through the plaintext OS resolver.
+# Keep DoH TLS SNI/hostname as cloudflare-dns.com; this maps only that hostname.
+--host-resolver-rules=MAP cloudflare-dns.com 1.1.1.1

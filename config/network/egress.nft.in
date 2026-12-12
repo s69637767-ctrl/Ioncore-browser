@@ -1,0 +1,10 @@
+# Render IONCORE_UID as the dedicated numeric browser uid. Load before launching
+# ANY browser process under that uid. inet covers both IPv4 and IPv6.
+# Template only: do not load into the development user's namespace.
+table inet ioncore_egress {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid IONCORE_UID udp dport { 53, 3478, 5349, 19302-19309 } reject
+        meta skuid IONCORE_UID tcp dport { 53, 3478, 5349, 19302-19309 } reject
+    }
+}

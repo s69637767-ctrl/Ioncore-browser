@@ -1,0 +1,16 @@
+{
+  "cef": {
+    "url": "https://github.com/chromiumembedded/cef.git",
+    "revision": "dd46a3761b5389255e1824c81ae1b131459f7cd0"
+  },
+  "chromium": {
+    "url": "https://chromium.googlesource.com/chromium/src.git",
+    "revision": "fc6af963edebc86a5d6779e29b94312ebe911538",
+    "tag": "143.0.7499.193"
+  },
+  "depot_tools": {
+    "url": "https://chromium.googlesource.com/chromium/tools/depot_tools.git",
+    "revision": "55aa73dee33483a7624dec2bab7b6380d68c36ee"
+  },
+  "python_bootstrap": "bootstrap-2@3.11.8.chromium.35_bin"
+}

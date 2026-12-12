@@ -60,6 +60,8 @@ fence или безопасного reclamation после разрыва свя
 producer. Сырые дескрипторы публичного OnAcceleratedPaint им не удовлетворяют.
 Требуется отдельная CEF/Chromium сборка; проверенная исходная ревизия CEF —
 `dd46a3761b5389255e1824c81ae1b131459f7cd0`, совместимый Chromium — `143.0.7499.193`.
+Ревизии исходников и depot_tools закреплены в `native/cef-source-lock.json`;
+воспроизводимая подготовка описана в [cef-native-build.md](cef-native-build.md).
 
 Диагностика устройства и создания pipeline без окна:
 

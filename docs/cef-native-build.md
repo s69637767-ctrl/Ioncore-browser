@@ -1,0 +1,74 @@
+# Подготовка native CEF/Chromium
+
+Закреплённые исходники перечислены в [cef-source-lock.json](../native/cef-source-lock.json):
+
+| Компонент | Ревизия |
+| --- | --- |
+| CEF, ветка 7499 | `dd46a3761b5389255e1824c81ae1b131459f7cd0` |
+| Chromium 143.0.7499.193 | `fc6af963edebc86a5d6779e29b94312ebe911538` |
+| depot_tools | `55aa73dee33483a7624dec2bab7b6380d68c36ee` |
+| Bootstrap Python | `3.11.8.chromium.35`, пакет из закреплённого CIPD manifest |
+
+Системный Python 3.14 не запускает штатный CEF automate-git.py этой ревизии:
+скрипт импортирует удалённый `urllib.request.FancyURLopener`. Подготовка использует
+Python 3.11 из CIPD. Отдельная установка пакетов в системный Python не нужна.
+
+На Linux выполните из Ioncore:
+
+```sh
+python3 tools/prepare_cef.py --root /home/kila/ioncore-native --sync
+```
+
+`--root` обязателен: это каталог вне репозитория на постоянном диске. Сам скрипт
+работает с системным Python 3; инструменты Chromium запускаются с Python из CIPD.
+Загрузка исходников требует минимум 100 GiB свободного места. Компиляция требует
+дополнительного места; этот порог проверяет только подготовку исходников.
+Не используйте `/tmp`: в текущей среде это ограниченный tmpfs, который очищается
+при перезапуске. Отдельный Chromium checkout не добавляется в Git Ioncore.
+
+Без `--sync` загружаются только три закреплённых Git-репозитория и bootstrap Python.
+С `--sync` gclient загружает зависимости Chromium без истории, hooks и сборки.
+Число задач sync ограничено двумя для машины с 8 GiB RAM. Прерванный fetch/sync
+можно продолжить той же командой. Скрипт проверяет remote, HEAD и compatibility
+CEF; существующие локальные изменения и другие ревизии требуют отдельного разбора.
+Он не сбрасывает и не заменяет такие checkouts.
+Параллельные запуски подготовки одного root блокируются; обнаруженный Git lock
+сохраняется. Проверка Chromium допускает вложенные untracked checkouts gclient,
+но отклоняет изменения tracked-файлов. Их очистка не выполняется.
+
+Это подготовка upstream sources. Скрипт не применяет producer extension,
+не собирает CEF и не делает `require_cef_frame_leases()` доступным.
+
+## Проверенные точки расширения
+
+В закреплённом CEF `libcef/browser/osr/video_consumer_osr.cc` создаёт
+`ScopedVideoFrameDone` при входе в `OnFrameCaptured()`. Его деструктор отправляет
+`FrameSinkVideoConsumerFrameCallbacks::Done()`. Borrowed DMA-BUF / DXGI handles
+передаются callback до этого деструктора.
+
+В закреплённом Chromium:
+
+- `components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc`
+  связывает оригинальный `media::VideoFrame` с self-owned Mojo receiver
+  `InFlightFrameDelivery`. Именно этот объект удерживает capture buffer.
+- `components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.cc`
+  вызывает `Done()` также из деструктора. Закрытие Mojo remote не является
+  безопасным способом карантина: оно способно вернуть буфер в пул, пока внешний
+  consumer GPU ещё работает. Протокол должен удерживать receiver/frame независимо
+  от разрыва канала до проверенного завершения или уничтожения consumer context.
+- `gpu/command_buffer/service/shared_image/shared_image_representation.h`
+  предоставляет `OverlayImageRepresentation::ScopedReadAccess`, acquire/release
+  fences. Доступ удерживается на GPU sequence, а не в UI callback.
+- `gpu/command_buffer/service/shared_image/ozone_image_backing.cc` получает
+  write fence при `BeginAccess(kOverlay)` и блокирует конфликтующие записи,
+  пока активен read access. Пустой acquire fence сам по себе не доказывает
+  выполнение требований consumer к готовности и Vulkan ownership/layout.
+- `gpu/command_buffer/service/shared_image/d3d_image_representation.cc`
+  реализует overlay через D3D11 access и ожидает пустой release fence.
+  Этот API не выдаёт требуемый DX12 shared fence. Нужен отдельный экспорт
+  fence/value и подтверждение resource state на том же LUID.
+
+Поэтому producer patch должен объединить удержание `VideoFrame`, scoped access,
+экспорт readiness и проверяемый release/disconnect. Сохранить только CEF callback
+или дублировать handle недостаточно. Критерии приёмки заданы в
+[cef-frame-lease.md](cef-frame-lease.md).

@@ -15,6 +15,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify CEF build memory limits
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s tools -p test_build_cef.py -v
       - name: Install pinned Rust
         run: rustup show
       - run: cargo fmt --all -- --check

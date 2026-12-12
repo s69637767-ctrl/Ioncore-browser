@@ -39,6 +39,37 @@ CEF; существующие локальные изменения и друг�
 Это подготовка upstream sources. Скрипт не применяет producer extension,
 не собирает CEF и не делает `require_cef_frame_leases()` доступным.
 
+## Ограничение памяти при сборке
+
+На машине с 8 GiB RAM все запуски Ninja должны использовать `-j1 -l1`;
+в GN дополнительно задаётся `concurrent_links=1`. ThinLTO отключается:
+закреплённый Chromium запрещает сочетать его с явным `concurrent_links`.
+Для CEF GN generation задайте следующие переменные вместе с остальными
+параметрами конфигурации:
+
+```sh
+export GN_DEFINES='is_component_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 concurrent_links=1 use_thin_lto=false use_siso=false'
+export GN_OUT_CONFIGS=Release_GN_x64
+```
+
+Component build и отключённые debug symbols уменьшают размер отдельных задач
+линковки. Это конфигурация для разработки и native tests; для выпуска CEF SDK
+потребуется отдельная сборка. Ограничение числа задач не гарантирует, что одна
+задача поместится в RAM, поэтому потребление памяти остаётся предметом проверки.
+
+После завершения sync, hooks, применения patches и CEF GN generation сборка
+запускается из Ioncore:
+
+```sh
+python3 tools/build_cef.py --root /home/kila/ioncore-native cefclient
+```
+
+Launcher использует закреплённый Ninja напрямую с `-j1 -l1`, проверяет
+эффективные GN arguments `concurrent_links=1`, `use_thin_lto=false` и
+`use_siso=false`, а также HEAD исходников. Он разделяет lock с подготовкой
+исходников, не допускает передачи Ninja options через targets и не меняет
+существующий `args.gn`. Запуск до подготовки build tree завершается ошибкой.
+
 ## Проверенные точки расширения
 
 В закреплённом CEF `libcef/browser/osr/video_consumer_osr.cc` создаёт

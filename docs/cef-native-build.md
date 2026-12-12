@@ -72,3 +72,35 @@ CEF; существующие локальные изменения и друг�
 экспорт readiness и проверяемый release/disconnect. Сохранить только CEF callback
 или дублировать handle недостаточно. Критерии приёмки заданы в
 [cef-frame-lease.md](cef-frame-lease.md).
+
+## Уточнения по backing и экспорту
+
+`media/video/renderable_gpu_memory_buffer_video_frame_pool.cc` возвращает
+`FrameResources` в пул через release callback при уничтожении `VideoFrame`.
+`FrameResources` владеет `ClientSharedImage` и ссылкой на внутренний пул;
+удержание оригинального `VideoFrame` продлевает жизнь обоих. Registry leases
+должен владеть этой ссылкой независимо от capturer, view и Mojo receiver.
+Destroy/Stop capturer не подтверждает завершение внешнего GPU consumer.
+
+На Linux `SkiaVkOzoneImageRepresentation::GetEndAccessState()` возвращает
+внешний queue family исходного импортированного `VulkanImage`. Закреплённые
+`ui/ozone/platform/wayland/gpu/vulkan_implementation_wayland.cc` и
+`ui/ozone/platform/drm/gpu/vulkan_implementation_gbm.cc` используют
+`VK_QUEUE_FAMILY_FOREIGN_EXT`; `ui/ozone/platform/x11/vulkan_implementation_x11.cc`
+использует `VK_QUEUE_FAMILY_EXTERNAL`. Consumer сейчас требует
+`FOREIGN_EXT/GENERAL`. Нельзя включать X11 producer по одному факту получения
+DMA-BUF и sync_file: нужно явно согласовать queue family и фактический layout
+после записи capture, проверив соответствующие release/acquire barriers.
+
+На Windows уже есть `gfx::D3DSharedFence` в `ui/gfx/win/d3d_shared_fence.*`:
+он создаёт `ID3D11Fence` с `D3D11_FENCE_FLAG_SHARED`, экспортирует NT handle/value
+и посылает GPU Signal через D3D11 immediate context. Такой fence — возможная
+основа экспорта для D3D12 consumer; это не keyed mutex. Но обычный overlay access
+его не экспортирует. `D3DImageBacking::BeginAccessD3D11()` ожидает предыдущие
+записи на GPU и регистрирует read access; расширение должно сигналить и
+экспортировать fence после этих зависимостей, сохраняя read access. При этом
+необходимо проверить NT texture handle, совместимость с D3D12, LUID и initial
+resource state. Keyed-mutex-only backing не удовлетворяет этому пути.
+
+Эти выводы получены из закреплённых исходников; producer extension и аппаратные
+CEF-тесты ещё не реализованы.

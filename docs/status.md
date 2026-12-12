@@ -97,6 +97,25 @@ sync_file → native GPU copy → wgpu shader, сверяет каждый пи�
 число открытых FD после прогрева не увеличилось. Это синтетический Vulkan
 producer, а не CEF, и ограниченная проверка ресурсов, а не длительный memory soak.
 
+Дополнительная проверка с Khronos validation layer 1.4.363, включая core и
+synchronization validation, прошла для обоих тестов без ошибок и предупреждений.
+Она выявила и позволила исправить ненулевой `pPlaneLayouts[].size` при импорте
+DRM modifier (`size-02267`) и недопустимые layout decorations SPIR-V (`10684`),
+генерируемые Naga 28 для локальных массива и структуры в vertex shader.
+Координаты fullscreen triangle теперь вычисляются из vertex index, результат
+вершины возвращается конструктором структуры.
+
+Для проверки с доступной `VK_LAYER_KHRONOS_validation`:
+
+```sh
+python3 tools/validate_linux_import.py --output /path/to/persistent/validation
+```
+
+Для локально распакованного SDK задайте `VK_LAYER_PATH` и `LD_LIBRARY_PATH`.
+Скрипт запускает каждый тест в отдельном процессе с отдельным журналом, проверяет
+включение core/synchronization validation и отклоняет VUID, sync hazards,
+ошибки или предупреждения слоя даже при успешном exit code теста.
+
 Windows DXGI/DX12 consumer проходит cross-check и Clippy для
 x86_64-pc-windows-msvc. Запуск на Windows GPU, Windows Vulkan import, реальные
 device-loss/OOM, CEF lifetime/disconnect и длительная проверка утечек пока

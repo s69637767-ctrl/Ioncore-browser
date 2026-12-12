@@ -161,7 +161,9 @@ impl DmaBufFrame {
             .iter()
             .map(|plane| vk::SubresourceLayout {
                 offset: plane.offset,
-                size: plane.size,
+                // The descriptor size validates the exported plane, but Vulkan
+                // requires zero here (VUID size-02267) and derives its own size.
+                size: 0,
                 row_pitch: u64::from(plane.stride),
                 ..Default::default()
             })

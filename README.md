@@ -3,9 +3,9 @@
 Нативный браузер для Windows 11 и Linux Wayland/X11: Rust, CEF OSR,
 wgpu (Vulkan / DirectX 12), tokio, rayon и изолированный mistral.rs.
 
-Проект находится на этапе реализации. Текущий бинарник — bootstrap,
-не готовый браузер. Наличие интерфейса или policy-типа само по себе не
-означает, что соответствующая системная изоляция уже действует.
+Проект находится на этапе реализации. Текущий бинарник открывает нативное
+окно с wgpu surface; Chromium ещё не подключён. Наличие интерфейса или policy-типа
+само по себе не означает, что соответствующая системная изоляция уже действует.
 
 ## Проверка
 
@@ -29,5 +29,15 @@ CEF SDK, модели и личные данные в репозиторий н�
 cargo run -p ioncore-render --example gpu_probe --locked
 ```
 
-Нативного окна и CEF texture import пока нет: требуется расширить контракт
-владения кадрами CEF, описанный в [docs/cef-frame-lease.md](docs/cef-frame-lease.md).
+Проверка native surface, resize и восстановления Lost/Outdated в debug build:
+
+```sh
+cargo run -p ioncore --locked -- --surface-smoke
+cargo run -p ioncore --locked -- --surface-smoke --x11
+```
+
+Consumer DMA-BUF/Vulkan и DXGI/DX12 реализован. Linux import проверен с
+синтетическим GPU producer; настоящий CEF требует расширения удержания буфера
+и readiness fence по [контракту FrameLease](docs/cef-frame-lease.md).
+Закреплённые исходники и подготовка native build:
+[docs/cef-native-build.md](docs/cef-native-build.md).

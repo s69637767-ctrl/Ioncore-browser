@@ -48,7 +48,7 @@ CEF; существующие локальные изменения и друг�
 параметрами конфигурации:
 
 ```sh
-export GN_DEFINES='is_component_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 concurrent_links=1 use_thin_lto=false use_siso=false'
+export GN_DEFINES='is_component_build=true symbol_level=0 blink_symbol_level=0 v8_symbol_level=0 concurrent_links=1 use_sysroot=true use_thin_lto=false use_siso=false'
 export GN_OUT_CONFIGS=Release_GN_x64
 ```
 
@@ -65,10 +65,13 @@ python3 tools/build_cef.py --root /home/kila/ioncore-native cefclient
 ```
 
 Launcher использует закреплённый Ninja напрямую с `-j1 -l1`, проверяет
-эффективные GN arguments `concurrent_links=1`, `use_thin_lto=false` и
-`use_siso=false`, а также HEAD исходников. Он разделяет lock с подготовкой
-исходников, не допускает передачи Ninja options через targets и не меняет
-существующий `args.gn`. Запуск до подготовки build tree завершается ошибкой.
+эффективные GN arguments `concurrent_links=1`, `use_sysroot=true`,
+`use_thin_lto=false` и `use_siso=false`, а также HEAD исходников. Sysroot
+нужен для воспроизводимого набора системных заголовков: без него новый glibc
+может дать ошибку совместимости типов при компиляции SQLite. Launcher разделяет
+lock с подготовкой исходников, не допускает передачи Ninja options через targets
+и не меняет существующий `args.gn`. Запуск до подготовки build tree завершается
+ошибкой.
 
 ## Проверенные точки расширения
 
@@ -147,3 +150,36 @@ resource state. Keyed-mutex-only backing не удовлетворяет это�
 
 Эти выводы получены из закреплённых исходников; producer extension и аппаратные
 CEF-тесты ещё не реализованы.
+
+## Уточнённая точка готовности кадра
+
+Для GMB capture путь записи проходит через
+`SkiaOutputSurfaceImplOnGpu::CopyOutputRGBAInTexture()`: `BlitRequest` пишет в
+`VideoFrame` SharedImage, а запрос `populates_gpu_memory_buffer` удерживает
+результат до `ReadbackContextTexture::OnMailboxReady()`. Этот callback вызывается
+после завершения GPU work и только затем посылает `CopyOutputResult`; после него
+`DidCopyFrame()` допускает кадр к доставке. Ожидание асинхронное, но внешний
+consumer не получает сам readiness fence. Эту границу можно использовать для
+проверки/создания producer lease, однако она не заменяет exportable fence,
+нужный межпроцессному GPU worker.
+При этом Skia вызывает finished callback немедленно, если flush завершился
+ошибкой до отправки work на GPU; callback сам по себе поэтому не должен
+авторизовать выдачу lease. Producer-патч обязан связать lease с успешным submit
+и валидным exported fence, а также иметь regression test на failed flush.
+
+В Vulkan `SkiaVkOzoneImageRepresentation::BeginAccess()` создаёт end semaphore,
+а `EndAccess()` экспортирует его как `gfx::GpuFenceHandle` для
+`OzoneImageBacking`. Producer extension должен передать дубликат сигнала в lease
+до передачи/освобождения access, а не пытаться восстановить готовность из
+начального `VideoFrame::acquire_sync_token()`. Для retained capture также нужен
+реальный end-state `GENERAL` в release barrier. На Windows доступный
+`gfx::D3DSharedFence` умеет выдавать NT shared handle и value; его создание и
+signal должны быть привязаны к тому же adapter/LUID, что и capture texture.
+
+Lease должен удерживать исходный `scoped_refptr<media::VideoFrame>` вне
+`CefVideoConsumerOSR::OnFrameCaptured()` до подтверждённого GPU completion.
+CEF callback API передаёт только opaque lease token и fence metadata; обычный
+возврат из `OnAcceleratedPaint` не освобождает backing. Разрыв callback pipe
+переводит lease в bounded quarantine; освобождение разрешается только по release
+fence либо после подтверждённого уничтожения consumer context. Реализация должна
+добавить к этому контракту native lifetime/disconnect tests до включения пути.

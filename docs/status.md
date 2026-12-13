@@ -142,4 +142,34 @@ python3 tools/validate_linux_import.py --output /path/to/persistent/validation
 Windows DXGI/DX12 consumer проходит cross-check и Clippy для
 x86_64-pc-windows-msvc. Запуск на Windows GPU, Windows Vulkan import, реальные
 device-loss/OOM, CEF lifetime/disconnect и длительная проверка утечек пока
-не выполнены. До их завершения этап 2 не принят, этап 3 не начат.
+не выполнены. До их завершения этап 2 не принят. Независимые модули этапа 3
+реализованы, как описано выше; browser integration остаётся отдельной работой.
+
+## Producer lease patch (CEF/Chromium)
+
+Сервисный путь producer-lease реализован и проверен native-тестами Chromium,
+но CEF interop по-прежнему недоступен:
+
+- `FrameLeaseRegistry` в
+  `components/viz/service/frame_sinks/video_capture/frame_lease_registry.*`
+  удерживает исходный `media::VideoFrame` независимо от capturer, его Mojo
+  receiver и пула кадров.
+- `FrameSinkManagerImpl` владеет реестром, выдаёт сессии и переживает capturers;
+  общая квота слотов и бюджет байт действуют на все сессии и поколения.
+- `Done()` больше не освобождает backing. Освобождение выполняется только
+  `DoneWithReleaseProof` с подтверждённым завершением GPU либо
+  `OnConsumerContextDestroyed` для quarantined записей.
+- Обрыв callback pipe переводит запись в `Quarantined` без возврата в пул;
+  смена пула увеличивает `generation`, поэтому поздний release не освобождает
+  новый кадр.
+
+Патч оформлен воспроизводимо: `cef/patch/patches/osr_producer_lease.patch`
+зарегистрирован в `cef/patch/patch.cfg` и применяется `patch -p0` на чистом
+checkout закреплённых ревизий (проверено dry-run против `HEAD`). Сборка
+`viz_unittests` и полный прогон 2299 тестов проходят, включая 8 новых lease
+тестов.
+
+Не выполнены и остаются обязательными для включения interop: CEF client
+release API на базе `OnAcceleratedPaint`, аппаратная GPU validation DMA-BUF и
+DXGI/DX12, lifetime/disconnect тесты с реальным consumer context, memory soak
+и Windows GPU прогон.

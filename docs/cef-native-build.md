@@ -183,3 +183,71 @@ CEF callback API передаёт только opaque lease token и fence metad
 переводит lease в bounded quarantine; освобождение разрешается только по release
 fence либо после подтверждённого уничтожения consumer context. Реализация должна
 добавить к этому контракту native lifetime/disconnect tests до включения пути.
+
+## Срок жизни реестра и порядок shutdown
+
+`FrameSinkManagerImpl::OnCapturerConnectionLost()` удаляет capturer из
+`video_capturers_`; `Start()` также заменяет его `frame_pool_`. Поэтому lease
+registry должен владеть исходным `VideoFrame` независимо от этих объектов,
+с общей квотой для активных и quarantined записей всех capturers и поколений.
+Квота не возвращается при закрытии Mojo pipe. Нужен также бюджет памяти:
+лимит количества кадров без ограничения размера allocation не ограничивает VRAM.
+
+Менеджер тоже не является окончательной границей времени жизни:
+`VizCompositorThreadRunnerImpl::TearDownOnCompositorThread()` удаляет
+`frame_sink_manager_`, затем output surface и GMB context provider.
+`VizMainImpl` останавливает compositor thread перед уничтожением GPU service.
+При этом удержанный `VideoFrame` сохраняет `InternalRefCountedPool` и его
+`GmbVideoFramePoolContext`; context содержит `raw_ptr<GpuServiceImpl>`,
+`SchedulerSequence` и `SharedImageInterfaceInProcess`. Его деструктор
+планирует работу на GPU и синхронно ждёт её выполнения.
+
+Следовательно, просто вынести запись за время жизни менеджера недостаточно:
+очистка не должна обращаться к уже уничтоженным GPU service/scheduler или
+остановленному task runner. Патч должен задать порядок остановки доставки,
+подтверждения завершения consumer, освобождения retained frames/scoped access
+на соответствующих sequences и лишь затем teardown этих сервисов.
+Закрытие канала, уничтожение producer context или остановка compositor thread
+не доказывают завершение внешнего consumer GPU. Этот порядок требует native
+shutdown test наряду с обычными capturer-disconnect tests.
+
+## Возобновление сборки native tests
+
+На текущем CachyOS host сборка `viz_unittests` остановилась при генерации
+`gen/third_party/blink/renderer/platform/color_data.cc`: в PATH отсутствовал
+`gperf`. Для продолжения локально распакован только `usr/bin/gperf` из пакета
+Arch `gperf-3.3-2-x86_64.pkg.tar.zst` в
+`/home/kila/ioncore-native/host-tools/gperf-3.3-2/`.
+Detached signature проверена через `pacman-key --verify`; SHA-256 архива:
+`87c8fb6323a2609b77767d2820f26b4c0d3337367a753d0b84180a983a6a1aa3`.
+Это зависимость build host, отдельно от закреплённых CEF/Chromium sources.
+
+Возобновление на существующем build tree с постоянным журналом:
+
+```sh
+PATH="/home/kila/ioncore-native/host-tools/gperf-3.3-2/usr/bin:$PATH" \
+  python3 tools/build_cef.py --root /home/kila/ioncore-native viz_unittests \
+  >> /home/kila/ioncore-native/viz_unittests-build.log 2>&1
+```
+
+Успех этой команды подтверждает сборку test binary. Выполнение native tests
+и приёмка producer extension требуют отдельных запусков и результатов.
+
+## Пересборка producer lease patch
+
+Патч `osr_producer_lease` (см. `cef/patch/patch.cfg`) применён к рабочему дереву
+и зарегистрирован для будущих sync. Проверка формата на чистом checkout:
+
+```sh
+cd /home/kila/ioncore-native/chromium/src
+git apply --check -p0 --reverse cef/patch/patches/osr_producer_lease.patch
+```
+
+После изменения затронутых файлов патч нужно перегенерировать из дерева
+командой `git diff --no-prefix -- <files>` (без pre-existing hunks других
+изменений checkout) и повторить проверку. Новые lease-тесты запускаются как:
+
+```sh
+./out/Release_GN_x64/viz_unittests \
+  --gtest_filter="FrameLeaseRegistryTest.*:FrameLeaseStateTest.*:InFlightFrameDeliveryTest.*"
+```

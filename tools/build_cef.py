@@ -17,7 +17,12 @@ import sys
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-REQUIRED_ARGS = {"concurrent_links": "1", "use_thin_lto": "false", "use_siso": "false"}
+REQUIRED_ARGS = {
+    "concurrent_links": "1",
+    "use_sysroot": "true",
+    "use_thin_lto": "false",
+    "use_siso": "false",
+}
 
 
 def build(root, output, targets):

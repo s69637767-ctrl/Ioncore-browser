@@ -51,8 +51,9 @@ class BuildLimitsTest(unittest.TestCase):
         self.assertNotIn("NINJAFLAGS", call.kwargs["env"])
 
     def test_unsafe_or_missing_gn_arguments_block_ninja(self):
-        for name, unsafe in (("concurrent_links", "4"), ("use_thin_lto", "true"),
-                             ("use_siso", "true"), ("concurrent_links", None)):
+        for name, unsafe in (("concurrent_links", "4"), ("use_sysroot", "false"),
+                             ("use_thin_lto", "true"), ("use_siso", "true"),
+                             ("concurrent_links", None), ("use_sysroot", None)):
             with self.subTest(name=name, unsafe=unsafe):
                 self.effective = dict(build_cef.REQUIRED_ARGS)
                 if unsafe is None:

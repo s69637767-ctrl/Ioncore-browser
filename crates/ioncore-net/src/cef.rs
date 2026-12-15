@@ -69,6 +69,24 @@ extern "C" fn ioncore_doh_lookup_v1(query: Option<&mut Query>) -> u32 {
     service.resolve(query)
 }
 
+type DohLookup = unsafe extern "C" fn(*mut Query) -> u32;
+
+unsafe extern "C" {
+    fn ioncore_install_doh_v1(lookup: Option<DohLookup>) -> bool;
+}
+
+unsafe extern "C" fn doh_trampoline(query: *mut Query) -> u32 {
+    // SAFETY: the net stack passes either a live IoncoreDnsQuery or null.
+    ioncore_doh_lookup_v1(unsafe { query.as_mut() })
+}
+
+/// Installs the Rust DoH resolver into the linked Chromium net stack. Must run
+/// before `CefInitialize`; returns false when the net stack rejects the hook.
+pub fn install_doh_hook() -> bool {
+    // SAFETY: the trampoline matches the IoncoreDohLookup C ABI.
+    unsafe { ioncore_install_doh_v1(Some(doh_trampoline)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

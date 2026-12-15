@@ -8,6 +8,8 @@ use url::Url;
 
 pub const EMBEDDING_DIMENSIONS: usize = 384;
 
+pub mod shell;
+
 pub struct Profile {
     resolver: DohResolver,
     storage: Option<Storage>,

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     mem::{offset_of, size_of},
     os::fd::{BorrowedFd, OwnedFd},
 };
@@ -15,6 +16,7 @@ use crate::{
 };
 
 const LIMIT: usize = 8;
+const MAX_SESSIONS: usize = 16;
 const ABANDONED: u32 = 0;
 const GPU_COMPLETE: u32 = 1;
 const UNUSED: u32 = 2;
@@ -47,7 +49,7 @@ struct PaintExtra {
 
 #[repr(C)]
 #[derive(Default)]
-struct PaintInfo {
+pub struct PaintInfo {
     size: usize,
     planes: [PaintPlane; 4],
     plane_count: i32,
@@ -166,7 +168,8 @@ struct Consumer {
     pool: LeasePool,
     pending: Vec<Pending>,
     last_token: u64,
-    producer: (u64, u64, u64),
+    producers: HashMap<u64, (u64, u64)>,
+    active: (u64, u64),
     session: u64,
     epoch: u64,
     outcomes: Outcomes,
@@ -178,7 +181,8 @@ impl Consumer {
             pool: LeasePool::new(LIMIT),
             pending: Vec::with_capacity(LIMIT),
             last_token: 0,
-            producer: (0, 0, 0),
+            producers: HashMap::new(),
+            active: (0, 0),
             session: 0,
             epoch: 0,
             outcomes: Outcomes::default(),
@@ -225,6 +229,25 @@ impl Consumer {
                 item.abandoned = true;
             }
         }
+    }
+
+    #[cfg(feature = "cef-shell")]
+    fn confirm_retired(&mut self, current_epoch: u64) -> usize {
+        let mut keys: Vec<FrameKey> = self
+            .pending
+            .iter()
+            .filter(|item| item.abandoned && item.key.generation < current_epoch)
+            .map(|item| item.key)
+            .collect();
+        keys.sort_unstable_by_key(|key| (key.frame, key.session));
+        let mut confirmed = 0;
+        for key in keys {
+            let retired = key.generation;
+            if self.confirm_teardown(key, retired) {
+                confirmed += 1;
+            }
+        }
+        confirmed
     }
 
     fn confirm_teardown(&mut self, key: FrameKey, retired_epoch: u64) -> bool {
@@ -293,13 +316,18 @@ impl Consumer {
             release(token, UNUSED);
             self.outcomes.unused += 1;
         };
-        if id.0 == 0
-            || id.1 == 0
-            || id.2 == 0
-            || id <= self.producer
-            || epoch == 0
-            || epoch < self.epoch
-        {
+        if id.0 == 0 || id.1 == 0 || id.2 == 0 || epoch == 0 || epoch < self.epoch {
+            unused();
+            return Ok(false);
+        }
+        // Capture sessions are independent per browser (one per tab), while
+        // tokens stay globally monotonic. Each session must only move forward
+        // within its own generation/frame sequence.
+        let fresh = match self.producers.get(&id.0) {
+            Some(&(generation, frame)) => id.1 > generation || (id.1 == generation && id.2 > frame),
+            None => true,
+        };
+        if !fresh {
             unused();
             return Ok(false);
         }
@@ -310,7 +338,7 @@ impl Consumer {
                 return Err(error);
             }
         };
-        let changed = (id.0, id.1, epoch) != (self.producer.0, self.producer.1, self.epoch);
+        let changed = (id.0, id.1, epoch) != (self.active.0, self.active.1, self.epoch);
         let key = FrameKey {
             session: if changed { token } else { self.session },
             generation: epoch,
@@ -338,7 +366,11 @@ impl Consumer {
             self.poll();
             return Ok(false);
         }
-        self.producer = id;
+        if self.producers.len() >= MAX_SESSIONS && !self.producers.contains_key(&id.0) {
+            self.producers.clear();
+        }
+        self.producers.insert(id.0, (id.1, id.2));
+        self.active = (id.0, id.1);
         self.session = key.session;
         self.epoch = epoch;
         let frame = unsafe { DmaBufFrame::from_retained(descriptor, lease) };
@@ -347,6 +379,76 @@ impl Consumer {
             self.poll();
         }
         Ok(queued)
+    }
+}
+
+/// Host-side endpoint used by the main window to route CEF OSR paints into the
+/// surface render worker. Only lease-protected accelerated paints are accepted.
+#[cfg(feature = "cef-shell")]
+pub struct ShellConsumer {
+    inner: Consumer,
+}
+
+#[cfg(feature = "cef-shell")]
+impl Default for ShellConsumer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "cef-shell")]
+impl ShellConsumer {
+    pub fn new() -> Self {
+        Self {
+            inner: Consumer::new(),
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        info: &PaintInfo,
+        epoch: u64,
+        send: impl FnMut(Command) -> bool,
+    ) -> Result<bool, RenderError> {
+        self.inner.paint(info, epoch, send)
+    }
+
+    pub fn skip(&mut self, info: &PaintInfo) -> Result<(), RenderError> {
+        self.inner.skip(info)
+    }
+
+    pub fn poll(&mut self) {
+        self.inner.poll();
+    }
+
+    pub fn disconnect(&mut self) {
+        self.inner.disconnect();
+    }
+
+    /// Confirms teardown for abandoned frames from device epochs older than
+    /// `current_epoch`. Safe to retry; unconfirmed frames stay pending.
+    pub fn confirm_retired(&mut self, current_epoch: u64) -> usize {
+        self.inner.confirm_retired(current_epoch)
+    }
+
+    pub fn outstanding(&self) -> usize {
+        self.inner.pool.outstanding()
+    }
+
+    pub fn abandoned(&self) -> usize {
+        self.inner
+            .pending
+            .iter()
+            .filter(|item| item.abandoned)
+            .count()
+    }
+
+    pub fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.inner.outcomes.completed,
+            self.inner.outcomes.unused,
+            self.inner.outcomes.quarantined,
+        )
     }
 }
 

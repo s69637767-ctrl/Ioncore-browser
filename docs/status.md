@@ -7,15 +7,18 @@
 | 1. Репозиторий | Workspace Rust 2024, lint policy, gitignore, CI Linux/Windows | Опубликован коммит f2d8c15; CI Linux и Windows прошёл |
 | 2. Графика | winit + wgpu, CEF OSR, FrameLease, DMA-BUF/Vulkan и DXGI/DX12 consumer | Этап закрыт для стенда Linux/X11 на GTX 1650. Windows GPU и подключение CEF к основному окну остаются отдельными задачами |
 | 3. Сеть / SQLite | Hickory DoH в CEF ResolveHost, профиль SQLite WAL/FTS5/vec0, приватный режим | Закрыт для профиля приложения и стенда Linux/X11. Системные правила сети не установлены |
-| 4. IPC / вкладки | Критерии изоляции описаны | Реализация не начата |
+| 4. IPC / вкладки | CEF OSR в основном окне, lease-конвейер, вкладки, навигация, UI, история/закладки/подсказки | Закрыт для Linux/X11 x86-64; Windows, Wayland и IME остаются вне проверки |
 | 5. AI / RAG | Критерии памяти и kill-switch описаны | Реализация не начата |
 | 6. UI / аудио | Критерии viewport и разрешений описаны | Реализация не начата |
 
-Бинарник создаёт профиль, нативное окно и swapchain. Chromium пока запускается
-только в отдельных стендах. Этапы 4–6 не начаты.
+Бинарник создаёт профиль, нативное окно и swapchain. В сборке с feature
+`cef-shell` на Linux/X11 Chromium OSR встраивается в основное окно; без feature
+запускаются профиль, surface smoke и графический worker без веб-контента.
+Этапы 5–6 не начаты.
 Сеть описана в [network.md](network.md), БД — в [storage.md](storage.md).
 Для [протокола FrameLease](cef-frame-lease.md) требуется сборка CEF с патчами
-Ioncore. Аппаратная проверка выполняется в [отдельном хосте](../native/cef_probe/README.md).
+Ioncore. Аппаратная проверка стенда выполняется в
+[отдельном хосте](../native/cef_probe/README.md).
 
 ## Приёмка этапа 3 на Linux/X11
 
@@ -54,8 +57,11 @@ OOM и ошибки GPU validation завершают worker с диагност
 Композиционный WGSL shader читает GPU texture через `textureLoad`. Native
 consumer копирует внешний кадр только средствами GPU в собственную texture,
 согласованную с wgpu layout/state tracking. Основной путь не содержит CPU
-readback/upload. Контент CEF пока не подключён: приложение показывает очистку
-поверхности. `require_cef_frame_leases()` возвращает ошибку недоступной интеграции.
+readback/upload. Без feature `cef-shell` приложение показывает очистку
+поверхности и `require_cef_frame_leases()` возвращает ошибку недоступной
+интеграции. С feature `cef-shell` основной shell передаёт accelerated OSR
+кадры через `ShellConsumer` того же worker; оболочка (вкладки, адресная строка,
+подсказки) рисуется отдельными UI pipelines поверх page rect.
 
 Consumer проверяет DRM render node / DXGI LUID, формат и размеры; Linux также
 проверяет DRM modifier, число planes и общий backing allocation. GPU ждёт
@@ -185,3 +191,79 @@ FD изменился с 3 до 612. Эта диагностическая па�
 Замеры за 60 кадров не доказывают освобождение всех ресурсов при выходе.
 Стенд загружает локальную `data:`-страницу с отключённым sandbox и сетевой
 службой внутри хоста. Эти параметры не применяются в основном приложении.
+
+## Приёмка этапа 4 на Linux/X11, 15 декабря 2026 года
+
+Сборка `cargo build -p ioncore --locked --offline --features cef-shell`
+скомпилировала `native/cef_shell/cef_shell.cc` закреплённым Chromium clang++
+и слинковала `ioncore` с `libcef`, `libcef_dll_wrapper` и `libnet` из
+`Release_GN_x64`. CEF запускается с `external_message_pump=1`,
+`windowless_rendering_enabled=1` и ozone X11; `CefDoMessageLoopWork()`
+вызывается из `about_to_wait` winit, а `OnScheduleMessagePumpWork` будит
+event loop. До `CefInitialize` устанавливается `ioncore_install_doh_v1`
+через `ioncore_net::install_doh_hook`; отказ установки или инициализации
+прерывает запуск.
+
+Callbacks C ABI доставляют создание/закрытие browser, адрес, заголовок,
+loading/canGoBack/canGoForward, accelerated paint и software paint. Мышь,
+колесо, клавиатура и view size передаются в `CefBrowserHost` в логических
+координатах страницы с scale factor. Ввод с клавиатуры ограничен ASCII и
+Windows VK-кодом (IME/не-ASCII символы не пробрасываются); всплывающие окна
+игнорируются.
+
+`ShellConsumer` принимает только lease-backed accelerated paint: при epoch=0,
+невалидном lease или ошибке callback кадр освобождается как `UNUSED` и не
+показывается; software `OnPaint`, ошибка `skip`/`paint` или отказ worker
+завершают работу fail-closed. После возврата frame lease в worker вызывается
+`Command::Frame`, а completion fence через `poll()` освобождает lease как
+`GPU_COMPLETE`. `confirm_retired(epoch)` подтверждает карантин кадров старого
+device epoch. Закрытие вкладки или окна вызывает `CloseBrowser(force)`,
+доигрывает pump до `OnBeforeClose` с ограниченным таймаутом, затем
+`CefShutdown`, закрытие профиля в storage-потоке и join GPU worker. Для
+каждого закрытого browser CEF уничтожает consumer, а `PendingLeases` через
+деструктор освобождают teardown remote, что приводит к
+`OnConsumerContextDestroyed` в Viz.
+
+UI-оболочка рисует вкладки (создать/закрыть/переключить), Назад/Вперёд/Обновить,
+индикатор загрузки, адресную строку и до шести подсказок. Нормализация ввода
+превращает URL или host с точкой/localhost в навигацию, иначе — в поиск
+DuckDuckGo. `Ctrl+L/T/W/D/R`, `F5`, `Escape`, стрелки/Enter в omnibox
+обрабатываются shell; клики по chrome и странице маршрутизируются через
+`hit_test` в логических координатах. Шрифтовый атлас генерируется
+`tools/make_font_atlas.py` из DejaVuSans и встраивается в бинарник.
+
+`StorageService` владеет `Profile` в отдельном потоке с current-thread Tokio:
+поиск подсказок (FTS5 + vec0), запись визитов завершённых HTTP(S) страниц вне
+`--private`, закладка по `page_id` через `Ctrl+D` и закрытие профиля идут
+через ограниченные каналы. Временный эмбеддер подсказок — детерминированный
+trigram-hash на 384 измерения в `shell::embed`; он заменяется моделью этапа 5.
+В `--private` не выполняются поиск подсказок, запись истории и закладки.
+
+Аппаратный smoke выполнен на X11 (GTX 1650):
+
+```sh
+DISPLAY=:0 ./target/debug/ioncore \
+  --profile /tmp/opencode/ioncore-smoke-profile \
+  --browser-smoke https://example.com/ --x11
+```
+
+Он штатно завершился с кодом 0 и сообщением:
+
+```text
+Browser smoke passed: https://example.com/ loaded, paints 1, leases completed 1, unused 0, quarantined 0.
+```
+
+`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked
+-- -D warnings`, `cargo clippy -p ioncore --features cef-shell --all-targets
+--locked -- -D warnings` и `cargo test --workspace --locked` прошли; для
+`ioncore --features cef-shell` прошли 12 shell unit-тестов и profile-тесты.
+Unit-тесты покрывают вкладки, нормализацию omnibox, подсказки FTS5+vec0
+(включая fail-closed для private), storage-сервис, layout/hit-test UI, атлас
+шрифта и эмбеддер. Аппаратный smoke не заменяет длительный memory soak,
+проверку device-loss с живым CEF, Wayland и Windows/DX12.
+
+Последнее замечание к стенду и основному приложению: на стенде загружается
+локальная `data:`-страница и отключена сетевая служба, тогда как основной shell
+загружает сетевые URL через strict DoH и `NetworkServiceInProcess2`. В обоих
+текущих dev-запусках CEF включён `no_sandbox=1`; sandbox-процессы CEF остаются
+отдельной задачей.

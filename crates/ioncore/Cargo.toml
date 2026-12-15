@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+cef-shell = ["ioncore-net/cef-doh", "ioncore-render/cef-shell"]
+
 [dependencies]
 ioncore-net = { path = "../ioncore-net" }
 ioncore-render = { path = "../ioncore-render" }

@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     RenderError,
-    compositor::Compositor,
+    compositor::{Compositor, DynamicBuffer, UiAssets, UiScreen, encode_vertices},
     gpu::{self, Fault, Gpu},
     lease::FrameGate,
     native::{CopyReaper, NativeFrame, PendingCopy},
@@ -33,6 +33,10 @@ pub enum Command {
         session: u64,
         device_epoch: u64,
     },
+    /// Replace the shell chrome font atlas; uploaded on the next present.
+    UiAssets(Arc<UiAssets>),
+    /// Replace the shell chrome frame; `None` shows only the page surface.
+    Ui(Option<Arc<UiScreen>>),
     /// Debug diagnostic: exercise real swapchain reconfiguration through the
     /// same policy entry point used by acquisition errors. No driver reset.
     #[cfg(debug_assertions)]
@@ -72,6 +76,11 @@ impl RenderHandle {
     }
     pub fn try_send(&self, command: Command) -> Result<(), TrySendError<Command>> {
         self.sender.try_send(command)
+    }
+    /// Cloneable bounded command sender for native callbacks that must not
+    /// borrow the event-loop handle.
+    pub fn sender(&self) -> SyncSender<Command> {
+        self.sender.clone()
     }
     pub fn shutdown(&self) {
         self.signals.stop.store(true, Ordering::Release);
@@ -246,6 +255,11 @@ async fn run(
     let mut gate = FrameGate::new();
     signals.import_epoch.store(gate.epoch(), Ordering::Release);
     let mut source: Option<wgpu::Texture> = None;
+    let mut ui_assets: Option<Arc<UiAssets>> = None;
+    let mut ui_scene: Option<Arc<UiScreen>> = None;
+    let mut atlas: Option<wgpu::BindGroup> = None;
+    let mut solid_buffer: Option<DynamicBuffer> = None;
+    let mut text_buffer: Option<DynamicBuffer> = None;
     let mut redraw = true;
     let _ = events.try_send(Event::Initialized);
     let _ = events.try_send(Event::ImportEpoch {
@@ -282,6 +296,15 @@ async fn run(
                     pending.clear();
                     redraw = true;
                 }
+            }
+            Ok(Command::UiAssets(assets)) => {
+                ui_assets = Some(assets);
+                atlas = None;
+                redraw = true;
+            }
+            Ok(Command::Ui(scene)) => {
+                ui_scene = scene;
+                redraw = true;
             }
             #[cfg(debug_assertions)]
             Ok(Command::DiagnoseSurfaceLoss { outdated }) => {
@@ -327,6 +350,15 @@ async fn run(
                         pending.clear();
                         redraw = true;
                     }
+                }
+                Ok(Command::UiAssets(assets)) => {
+                    ui_assets = Some(assets);
+                    atlas = None;
+                    redraw = true;
+                }
+                Ok(Command::Ui(scene)) => {
+                    ui_scene = scene;
+                    redraw = true;
                 }
                 #[cfg(debug_assertions)]
                 Ok(Command::DiagnoseSurfaceLoss { outdated }) => {
@@ -375,6 +407,9 @@ async fn run(
             Some(Fault::DeviceLost) => {
                 recovery.device_lost();
                 compositor = None;
+                atlas = None;
+                solid_buffer = None;
+                text_buffer = None;
                 source = None;
                 pending.clear();
                 gate.invalidate();
@@ -386,6 +421,9 @@ async fn run(
             Action::Stop => return Err(RenderError::RecoveryExhausted),
             Action::RecreateDevice => {
                 compositor = None;
+                atlas = None;
+                solid_buffer = None;
+                text_buffer = None;
                 source = None;
                 pending.clear();
                 gate.invalidate();
@@ -427,6 +465,7 @@ async fn run(
             }
             Action::Reconfigure => {
                 compositor = None;
+                atlas = None;
                 match configure(&surface, &gpu, recovery.extent()).await {
                     Ok(pipeline) => {
                         compositor = Some(pipeline);
@@ -468,7 +507,50 @@ async fn run(
             let binding = source.as_ref().map(|texture| {
                 compositor.bind_source(&gpu.device, &texture.create_view(&Default::default()))
             });
-            compositor.encode(&mut encoder, &view, binding.as_ref());
+            let mut solid_count = 0u32;
+            let mut text_count = 0u32;
+            let page = if let Some(scene) = ui_scene.as_deref() {
+                if !scene.solids.is_empty() {
+                    let bytes = encode_vertices(&scene.solids);
+                    DynamicBuffer::upload(
+                        &mut solid_buffer,
+                        &gpu.device,
+                        &gpu.queue,
+                        "ui solids",
+                        &bytes,
+                    );
+                    solid_count = scene.solids.len() as u32;
+                }
+                if !scene.texts.is_empty() && ui_assets.is_some() {
+                    let bytes = encode_vertices(&scene.texts);
+                    DynamicBuffer::upload(
+                        &mut text_buffer,
+                        &gpu.device,
+                        &gpu.queue,
+                        "ui text",
+                        &bytes,
+                    );
+                    text_count = scene.texts.len() as u32;
+                }
+                scene.page
+            } else {
+                [-1.0, -1.0, 1.0, 1.0]
+            };
+            if let Some(assets) = ui_assets.as_ref()
+                && atlas.is_none()
+            {
+                atlas = Some(compositor.bind_atlas(&gpu.device, &gpu.queue, assets));
+            }
+            compositor.write_page_rect(&gpu.queue, page);
+            let solids = match (&solid_buffer, solid_count > 0) {
+                (Some(buffer), true) => Some((buffer.buffer(), solid_count)),
+                _ => None,
+            };
+            let texts = match (&text_buffer, &atlas, text_count > 0) {
+                (Some(buffer), Some(atlas), true) => Some((buffer.buffer(), text_count, atlas)),
+                _ => None,
+            };
+            compositor.encode_scene(&mut encoder, &view, binding.as_ref(), solids, texts);
             gpu.queue.submit([encoder.finish()]);
             let suboptimal = frame.suboptimal;
             if let Some(window) = window.as_ref() {

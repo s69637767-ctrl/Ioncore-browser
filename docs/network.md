@@ -50,6 +50,26 @@ native/cef_doh_probe/run.sh --live
 до `libc` для работы `dlsym(RTLD_NEXT)`. Скрипт отклоняет ошибки `dlsym` в
 логах и сохраняет результаты в `$IONCORE_NATIVE/validation/cef-doh-*`.
 
+## Основное окно с CEF OSR
+
+В сборке `ioncore` с feature `cef-shell` до `CefInitialize` вызывается
+`ioncore_net::install_doh_hook()`, а Chromium запускается с
+`NetworkServiceInProcess2`; если обработчик не установлен, приложение
+завершает запуск до создания окна. CEF helper-процессы используют тот же
+исполняемый файл (`browser_subprocess_path`), а кэш CEF по умолчанию лежит
+в `$XDG_CACHE_HOME/ioncore/cef` или `$HOME/.cache/ioncore/cef`
+(`IONCORE_CEF_CACHE` задаёт явный путь; в `--private` используется временный
+каталог процесса). Кэш Chrome-контента отключён флагом
+`UsePersistentCacheForCodeCache`.
+
+Команда `--browser-smoke https://example.com/` проверяет загрузку страницы в
+живом окне и проходит только после lease-backed accelerated paint и штатного
+закрытия CEF; сеть для этого smoke должна быть доступна. Проверка smoke не
+является packet capture и не устанавливает системные правила сети из
+`config/network/`, поэтому границы раздела «Границы проверки» остаются в силе.
+Отдельный DoH-хук не запрещает WebRTC/STUN/TURN и не ограничивает произвольные
+сокеты renderer/GPU-процессов.
+
 ## Границы проверки
 
 Каталог `config/network/` содержит шаблоны развёртывания.

@@ -1,0 +1,534 @@
+//! Thin safe-ish Rust boundary over the C ABI in `native/cef_shell`. All entry
+//! points run on the process main thread, which is also the CEF UI thread when
+//! external message pumping is enabled.
+//!
+//! The bridge owns the `ShellConsumer` and routes lease-protected accelerated
+//! paints into the render worker. Any protocol violation or software paint is
+//! reported as a fatal event instead of displaying unleased pixels.
+
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    sync::mpsc::SyncSender,
+};
+
+use ioncore_render::{PaintInfo, ShellConsumer, worker::Command};
+
+const PET_VIEW: c_int = 0;
+
+type SchedulePump = extern "C" fn(i64);
+type OnAfterCreated = extern "C" fn(u64, u64);
+type OnBeforeClose = extern "C" fn(u64);
+type OnString = extern "C" fn(u64, *const c_char);
+type OnLoading = extern "C" fn(u64, c_int, c_int, c_int);
+type OnPaint = extern "C" fn(u64, c_int, *const c_void);
+
+#[repr(C)]
+struct Callbacks {
+    schedule_pump: SchedulePump,
+    on_after_created: OnAfterCreated,
+    on_before_close: OnBeforeClose,
+    on_address_change: OnString,
+    on_title_change: OnString,
+    on_loading_state: OnLoading,
+    on_accelerated_paint: OnPaint,
+    on_software_paint: OnBeforeClose,
+}
+
+unsafe extern "C" {
+    fn ioncore_cef_execute_process(argc: c_int, argv: *mut *mut c_char) -> c_int;
+    fn ioncore_cef_initialize(
+        argc: c_int,
+        argv: *mut *mut c_char,
+        subprocess_path: *const c_char,
+        cache_path: *const c_char,
+        log_path: *const c_char,
+        callbacks: *const Callbacks,
+    ) -> c_int;
+    fn ioncore_cef_do_message_loop_work();
+    fn ioncore_cef_shutdown();
+    fn ioncore_cef_create_browser(
+        tag: u64,
+        width: c_int,
+        height: c_int,
+        scale: f32,
+        url: *const c_char,
+    ) -> c_int;
+    fn ioncore_cef_set_view(tag: u64, width: c_int, height: c_int, scale: f32);
+    fn ioncore_cef_navigate(tag: u64, url: *const c_char);
+    fn ioncore_cef_back(tag: u64);
+    fn ioncore_cef_forward(tag: u64);
+    fn ioncore_cef_reload(tag: u64);
+    fn ioncore_cef_stop(tag: u64);
+    fn ioncore_cef_close(tag: u64, force: c_int);
+    fn ioncore_cef_set_hidden(tag: u64, hidden: c_int);
+    fn ioncore_cef_set_focus(tag: u64, focus: c_int);
+    fn ioncore_cef_mouse_move(tag: u64, x: c_int, y: c_int, modifiers: u32, leave: c_int);
+    fn ioncore_cef_mouse_click(
+        tag: u64,
+        x: c_int,
+        y: c_int,
+        button: c_int,
+        up: c_int,
+        click_count: c_int,
+        modifiers: u32,
+    );
+    fn ioncore_cef_mouse_wheel(tag: u64, x: c_int, y: c_int, dx: c_int, dy: c_int, modifiers: u32);
+    fn ioncore_cef_key(
+        tag: u64,
+        event_type: c_int,
+        modifiers: u32,
+        windows_key_code: c_int,
+        native_key_code: c_int,
+        character: u16,
+        unmodified_character: u16,
+    );
+}
+
+#[derive(Debug)]
+pub enum BridgeEvent {
+    Created {
+        tag: u64,
+        browser_id: u64,
+    },
+    Closed {
+        tag: u64,
+    },
+    Address {
+        tag: u64,
+        url: String,
+    },
+    Title {
+        tag: u64,
+        title: String,
+    },
+    Loading {
+        tag: u64,
+        loading: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    PaintAccepted {
+        tag: u64,
+    },
+    Failed {
+        tag: u64,
+        message: String,
+    },
+}
+
+struct Bridge {
+    consumer: ShellConsumer,
+    sender: SyncSender<Command>,
+    wake: Box<dyn Fn()>,
+    events: VecDeque<BridgeEvent>,
+    active_tag: u64,
+    epoch: u64,
+}
+
+thread_local! {
+    static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
+}
+
+static CALLBACKS: Callbacks = Callbacks {
+    schedule_pump,
+    on_after_created,
+    on_before_close,
+    on_address_change,
+    on_title_change,
+    on_loading_state,
+    on_accelerated_paint,
+    on_software_paint,
+};
+
+fn push_event(event: BridgeEvent) {
+    BRIDGE.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut()
+            && let Some(bridge) = borrowed.as_mut()
+        {
+            bridge.events.push_back(event);
+        }
+    });
+}
+
+extern "C" fn schedule_pump(_delay_ms: i64) {
+    BRIDGE.with(|cell| {
+        if let Ok(borrowed) = cell.try_borrow()
+            && let Some(bridge) = borrowed.as_ref()
+        {
+            (bridge.wake)();
+        }
+    });
+}
+
+extern "C" fn on_after_created(tag: u64, browser_id: u64) {
+    push_event(BridgeEvent::Created { tag, browser_id });
+}
+
+extern "C" fn on_before_close(tag: u64) {
+    push_event(BridgeEvent::Closed { tag });
+}
+
+extern "C" fn on_address_change(tag: u64, url: *const c_char) {
+    push_event(BridgeEvent::Address {
+        tag,
+        url: callback_string(url),
+    });
+}
+
+extern "C" fn on_title_change(tag: u64, title: *const c_char) {
+    push_event(BridgeEvent::Title {
+        tag,
+        title: callback_string(title),
+    });
+}
+
+extern "C" fn on_loading_state(
+    tag: u64,
+    loading: c_int,
+    can_go_back: c_int,
+    can_go_forward: c_int,
+) {
+    push_event(BridgeEvent::Loading {
+        tag,
+        loading: loading != 0,
+        can_go_back: can_go_back != 0,
+        can_go_forward: can_go_forward != 0,
+    });
+}
+
+fn callback_string(pointer: *const c_char) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    // SAFETY: CEF passes a NUL-terminated string valid for the duration of
+    // this callback; the C string is copied before returning.
+    unsafe { CStr::from_ptr(pointer) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+extern "C" fn on_accelerated_paint(tag: u64, element_type: c_int, info: *const c_void) {
+    if info.is_null() {
+        push_event(BridgeEvent::Failed {
+            message: "CEF accelerated paint info was null".into(),
+            tag,
+        });
+        return;
+    }
+    // SAFETY: the C ABI passes a live `cef_accelerated_paint_info_t` whose
+    // layout and size are asserted by `PaintInfo` for this callback only.
+    let info = unsafe { &*(info as *const PaintInfo) };
+    BRIDGE.with(|cell| {
+        let Ok(mut borrowed) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(bridge) = borrowed.as_mut() else {
+            return;
+        };
+        if element_type != PET_VIEW || tag != bridge.active_tag {
+            if let Err(error) = bridge.consumer.skip(info) {
+                bridge.events.push_back(BridgeEvent::Failed {
+                    tag,
+                    message: format!("CEF skipped paint lease violation: {error}"),
+                });
+            }
+            return;
+        }
+        let epoch = bridge.epoch;
+        let sender = bridge.sender.clone();
+        let outcome = bridge
+            .consumer
+            .paint(info, epoch, |command| sender.try_send(command).is_ok());
+        match outcome {
+            Ok(true) => bridge.events.push_back(BridgeEvent::PaintAccepted { tag }),
+            Ok(false) => {}
+            Err(error) => bridge.events.push_back(BridgeEvent::Failed {
+                tag,
+                message: format!("CEF accelerated paint rejected: {error}"),
+            }),
+        }
+    });
+}
+
+extern "C" fn on_software_paint(tag: u64) {
+    push_event(BridgeEvent::Failed {
+        tag,
+        message: "CEF fell back to software paint; leased accelerated OSR is required".into(),
+    });
+}
+
+fn cstring(text: &str) -> Option<CString> {
+    CString::new(text).ok()
+}
+
+fn path_cstring(path: &Path) -> Option<CString> {
+    CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+fn process_argv() -> Option<(Vec<CString>, Vec<*mut c_char>)> {
+    let mut strings = Vec::new();
+    for argument in std::env::args_os() {
+        strings.push(CString::new(argument.as_bytes()).ok()?);
+    }
+    let pointers = strings
+        .iter()
+        .map(|string| string.as_ptr().cast_mut())
+        .collect::<Vec<_>>();
+    Some((strings, pointers))
+}
+
+/// Runs CEF subprocess dispatch. Returns `Some(exit_code)` when this process is
+/// a CEF helper and must exit immediately without opening a window.
+pub fn execute_process() -> Option<i32> {
+    let (_strings, mut pointers) = process_argv()?;
+    let argc = c_int::try_from(pointers.len()).ok()?;
+    // SAFETY: `pointers` is a live NUL-terminated argv array for the call.
+    let code = unsafe { ioncore_cef_execute_process(argc, pointers.as_mut_ptr()) };
+    (code >= 0).then_some(code)
+}
+
+/// Installs the Rust DoH hook and initializes CEF with the browser callbacks.
+/// The hook must already be installed in this process before calling.
+pub fn initialize(subprocess_path: &Path, cache_path: &Path, log_path: &Path) -> bool {
+    let Some(subprocess) = path_cstring(subprocess_path) else {
+        return false;
+    };
+    let Some(cache) = path_cstring(cache_path) else {
+        return false;
+    };
+    let Some(log) = path_cstring(log_path) else {
+        return false;
+    };
+    let Some((_strings, mut pointers)) = process_argv() else {
+        return false;
+    };
+    let Some(argc) = c_int::try_from(pointers.len()).ok() else {
+        return false;
+    };
+    // SAFETY: all strings and argv pointers stay live for this call; the
+    // callback table is a process-static with the exact C ABI layout.
+    let result = unsafe {
+        ioncore_cef_initialize(
+            argc,
+            pointers.as_mut_ptr(),
+            subprocess.as_ptr(),
+            cache.as_ptr(),
+            log.as_ptr(),
+            &CALLBACKS,
+        )
+    };
+    result != 0
+}
+
+pub fn do_work() {
+    // SAFETY: called on the main/UI thread during the winit event loop.
+    unsafe { ioncore_cef_do_message_loop_work() };
+}
+
+pub fn shutdown() {
+    // SAFETY: called once on the main/UI thread after every browser reported
+    // OnBeforeClose and the event loop has finished pumping.
+    unsafe { ioncore_cef_shutdown() };
+}
+
+/// Installs the callback bridge context for the current main thread.
+pub fn install(sender: SyncSender<Command>, wake: Box<dyn Fn()>) {
+    BRIDGE.with(|cell| {
+        *cell.borrow_mut() = Some(Bridge {
+            consumer: ShellConsumer::new(),
+            sender,
+            wake,
+            events: VecDeque::new(),
+            active_tag: 0,
+            epoch: 0,
+        });
+    });
+}
+
+/// Drops the callback bridge after `shutdown`; later callbacks become no-ops.
+pub fn detach() {
+    BRIDGE.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
+pub fn set_active(tag: u64) {
+    BRIDGE.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut()
+            && let Some(bridge) = borrowed.as_mut()
+        {
+            bridge.active_tag = tag;
+        }
+    });
+}
+
+pub fn set_epoch(epoch: u64) {
+    BRIDGE.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut()
+            && let Some(bridge) = borrowed.as_mut()
+        {
+            bridge.epoch = epoch;
+        }
+    });
+}
+
+pub fn take_events() -> Vec<BridgeEvent> {
+    BRIDGE.with(|cell| {
+        let Ok(mut borrowed) = cell.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let Some(bridge) = borrowed.as_mut() else {
+            return Vec::new();
+        };
+        bridge.events.drain(..).collect()
+    })
+}
+
+/// Polls producer receipts and confirms quarantined frames retired by an older
+/// render device epoch. Never blocks the UI thread.
+pub fn poll() {
+    BRIDGE.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut()
+            && let Some(bridge) = borrowed.as_mut()
+        {
+            bridge.consumer.poll();
+            let _ = bridge.consumer.confirm_retired(bridge.epoch);
+        }
+    });
+}
+
+pub fn counts() -> (u64, u64, u64) {
+    BRIDGE.with(|cell| {
+        if let Ok(borrowed) = cell.try_borrow()
+            && let Some(bridge) = borrowed.as_ref()
+        {
+            bridge.consumer.counts()
+        } else {
+            (0, 0, 0)
+        }
+    })
+}
+
+pub fn outstanding() -> usize {
+    BRIDGE.with(|cell| {
+        if let Ok(borrowed) = cell.try_borrow()
+            && let Some(bridge) = borrowed.as_ref()
+        {
+            bridge.consumer.outstanding()
+        } else {
+            0
+        }
+    })
+}
+
+pub fn create_browser(tag: u64, width: i32, height: i32, scale: f32, url: &str) -> bool {
+    let Some(url) = cstring(url) else {
+        return false;
+    };
+    // SAFETY: url is a live NUL-terminated string for the duration of the call.
+    unsafe { ioncore_cef_create_browser(tag, width, height, scale, url.as_ptr()) != 0 }
+}
+
+pub fn set_view(tag: u64, width: i32, height: i32, scale: f32) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_set_view(tag, width, height, scale) };
+}
+
+pub fn navigate(tag: u64, url: &str) {
+    let Some(url) = cstring(url) else {
+        return;
+    };
+    // SAFETY: url is a live NUL-terminated string for the duration of the call.
+    unsafe { ioncore_cef_navigate(tag, url.as_ptr()) };
+}
+
+pub fn back(tag: u64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_back(tag) };
+}
+
+pub fn forward(tag: u64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_forward(tag) };
+}
+
+pub fn reload(tag: u64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_reload(tag) };
+}
+
+pub fn stop(tag: u64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_stop(tag) };
+}
+
+pub fn close(tag: u64, force: bool) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_close(tag, force as c_int) };
+}
+
+pub fn set_hidden(tag: u64, hidden: bool) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_set_hidden(tag, hidden as c_int) };
+}
+
+pub fn set_focus(tag: u64, focus: bool) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_set_focus(tag, focus as c_int) };
+}
+
+pub fn mouse_move(tag: u64, x: i32, y: i32, modifiers: u32, leave: bool) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_mouse_move(tag, x, y, modifiers, leave as c_int) };
+}
+
+pub fn mouse_click(
+    tag: u64,
+    x: i32,
+    y: i32,
+    button: i32,
+    up: bool,
+    click_count: i32,
+    modifiers: u32,
+) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe {
+        ioncore_cef_mouse_click(tag, x, y, button, up as c_int, click_count, modifiers);
+    };
+}
+
+pub fn mouse_wheel(tag: u64, x: i32, y: i32, dx: i32, dy: i32, modifiers: u32) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_mouse_wheel(tag, x, y, dx, dy, modifiers) };
+}
+
+pub const KEY_RAWKEYDOWN: i32 = 0;
+pub const KEY_KEYUP: i32 = 2;
+pub const KEY_CHAR: i32 = 3;
+
+pub fn key(
+    tag: u64,
+    event_type: i32,
+    modifiers: u32,
+    windows_key_code: i32,
+    character: u16,
+    unmodified_character: u16,
+) {
+    // SAFETY: pure scalar C ABI call on the UI thread; native key code is 0
+    // because the bridge reports Windows virtual-key codes.
+    unsafe {
+        ioncore_cef_key(
+            tag,
+            event_type,
+            modifiers,
+            windows_key_code,
+            0,
+            character,
+            unmodified_character,
+        );
+    };
+}

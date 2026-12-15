@@ -8,6 +8,7 @@ repository.workspace = true
 
 [features]
 cef-osr-probe = []
+cef-shell = []
 
 [dependencies]
 wgpu = { version = "=28.0.0", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl"] }

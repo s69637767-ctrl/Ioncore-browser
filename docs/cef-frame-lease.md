@@ -1,13 +1,9 @@
 # Требуемый протокол владения accelerated OSR кадром
 
-Статус: проект расширения CEF; upstream CEF этого протокола не предоставляет.
-Этот документ не является реализованным zero-copy adapter.
-
-Реализована consumer-часть в `ioncore-render`: состояния FrameLease,
-ограничение in-flight imports, native fences и GPU copy. Linux-путь проверен
-с синтетическим Vulkan producer. Это не продлевает время жизни буфера CEF:
-producer extension и перечисленные ниже критерии приёмки остаются обязательны.
-Текущие результаты и команды проверок: [status.md](status.md).
+Для Linux x86-64 протокол реализован в [патчах CEF, Viz и ANGLE](../native/patches/README.md)
+и в `ioncore-render` с feature `cef-osr-probe`. На X11 проверен полный путь
+от `OnAcceleratedPaint` до возврата буфера в Viz. Upstream CEF такого
+протокола не предоставляет. Границы проверки описаны в [status.md](status.md).
 
 ## Причина
 
@@ -16,7 +12,7 @@ Callback `OnAcceleratedPaint` на CEF UI thread получает поверхн
 нативного дескриптора не обеспечивает неизменность содержимого. Vulkan/DX12
 consumer и Chromium producer могут работать на разных GPU queues.
 
-Подтверждение в реализации CEF: `CefVideoConsumerOSR::OnFrameCaptured`
+В исходном CEF `CefVideoConsumerOSR::OnFrameCaptured`
 создаёт `ScopedVideoFrameDone`; его деструктор вызывает
 `FrameSinkVideoConsumerFrameCallbacks::Done()` при выходе из функции.
 Перед этим `view_->OnAcceleratedPaint(...)` получает заимствованные handles
@@ -54,9 +50,16 @@ https://github.com/chromiumembedded/cef/blob/dd46a3761b5389255e1824c81ae1b131459
 
 Frame lease имеет единственного владельца. Release идемпотентен по
 `(session, generation, frame_id)`. Старое поколение не может освободить
-актуальный слот. Disconnect потребителя запускает reclamation в producer
-sequence, не оставляет кадры в бесконечном ожидании и не снимает владение
-с живого GPU. Число in-flight leases и импортов ограничено.
+актуальный слот. При разрыве callback pipe Viz переводит кадр в карантин.
+Без подтверждения слот остаётся занятым. Число leases и импортов ограничено.
+
+`release_lease(token, GPU_COMPLETE)` вызывается после сигнала completion fence.
+`UNUSED` допустим до отправки работы на GPU. При `ABANDONED` CEF закрывает
+callback pipe и сохраняет отдельный Mojo remote `FrameLeaseTeardown`.
+После завершения копий и уничтожения старого устройства worker сообщает новый
+epoch. UI сверяет предыдущий epoch с поколением импорта и вызывает
+`confirm_lease_teardown(token)` для каждого кадра. В Viz каждый receiver знает
+только свой `FrameLeaseKey`. Другие кадры того же поколения остаются в карантине.
 
 Реестр удерживает оригинальный `VideoFrame` независимо от capturer и его
 callback receiver. В закреплённом Chromium
@@ -107,7 +110,7 @@ Windows: нужен NT shared resource, совместимый с D3D12 и те�
 | Повторный release или старый ключ | Актуальная запись не освобождается; повторное подтверждение не уменьшает квоту |
 | Пустой, ошибочный или ещё не завершённый release fence | Кадр сохраняется; timeout не разрешает reuse |
 | Успешный release fence после disconnect | На producer sequence освобождается только соответствующий кадр, один раз |
-| Подтверждённое уничтожение consumer context | Освобождаются только leases соответствующей сессии/поколения |
+| Подтверждённое уничтожение consumer context | Один вызов освобождает только соответствующий кадр в карантине |
 | Failed flush/submit, недействительный readiness export | Consumer не получает пригодный к импорту lease |
 | Уничтожение менеджера при активных leases | Отсутствует освобождение backing до проверенного завершения внешних обращений |
 

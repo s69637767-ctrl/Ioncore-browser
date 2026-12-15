@@ -19,6 +19,8 @@ use tokio::{
 
 #[cfg(feature = "cef-doh")]
 mod cef;
+#[cfg(feature = "cef-doh")]
+pub use cef::install_doh_hook;
 
 const DNS_PATH: &str = "/dns-query";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);

@@ -7,9 +7,11 @@
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
-    any(test, feature = "cef-osr-probe")
+    any(test, feature = "cef-osr-probe", feature = "cef-shell")
 ))]
 mod cef;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cef-shell"))]
+pub use cef::{PaintInfo, ShellConsumer};
 pub mod compositor;
 pub mod gpu;
 pub mod lease;

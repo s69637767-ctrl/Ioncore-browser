@@ -148,8 +148,9 @@ release barrier. Поэтому текущий end state Chromium не дока�
 необходимо проверить NT texture handle, совместимость с D3D12, LUID и initial
 resource state. Keyed-mutex-only backing не удовлетворяет этому пути.
 
-Эти выводы получены из закреплённых исходников; producer extension и аппаратные
-CEF-тесты ещё не реализованы.
+Для Linux/X11 доступны [патчи расширения](../native/patches/README.md) и
+[аппаратный стенд](../native/cef_probe/README.md). Windows producer требует
+отдельной реализации.
 
 ## Уточнённая точка готовности кадра
 
@@ -167,12 +168,11 @@ consumer не получает сам readiness fence. Эту границу м�
 авторизовать выдачу lease. Producer-патч обязан связать lease с успешным submit
 и валидным exported fence, а также иметь regression test на failed flush.
 
-В Vulkan `SkiaVkOzoneImageRepresentation::BeginAccess()` создаёт end semaphore,
-а `EndAccess()` экспортирует его как `gfx::GpuFenceHandle` для
-`OzoneImageBacking`. Producer extension должен передать дубликат сигнала в lease
-до передачи/освобождения access, а не пытаться восстановить готовность из
-начального `VideoFrame::acquire_sync_token()`. Для retained capture также нужен
-реальный end-state `GENERAL` в release barrier. На Windows доступный
+В патче Viz запрашивает end-state `GENERAL` в release barrier и проверяет
+flush, submit и завершение работы GPU до доставки. CEF экспортирует `sync_file`
+для чтения каждой плоскости через `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, при
+необходимости объединяет их через `SYNC_IOC_MERGE` и передаёт заимствованный
+FD в callback. Ошибка экспорта исключает выдачу кадра. На Windows доступный
 `gfx::D3DSharedFence` умеет выдавать NT shared handle и value; его создание и
 signal должны быть привязаны к тому же adapter/LUID, что и capture texture.
 
@@ -233,10 +233,37 @@ PATH="/home/kila/ioncore-native/host-tools/gperf-3.3-2/usr/bin:$PATH" \
 Успех этой команды подтверждает сборку test binary. Выполнение native tests
 и приёмка producer extension требуют отдельных запусков и результатов.
 
+## Сборка основного окна с CEF
+
+После сборки `libcef.so`, `libcef_dll_wrapper.a` и заголовков CEF из
+`Release_GN_x64` основной бинарник собирается feature `cef-shell`:
+
+```sh
+cargo build -p ioncore --locked --features cef-shell
+```
+
+`crates/ioncore/build.rs` находит Chromium по `IONCORE_NATIVE` (по умолчанию
+`/home/kila/ioncore-native`) и `IONCORE_CEF_OUT` (по умолчанию
+`$IONCORE_NATIVE/chromium/src/out/Release_GN_x64`), компилирует
+`native/cef_shell/cef_shell.cc` закреплённым clang++ с sysroot/libc++ и
+линкует thin C ABI glue с `libcef_dll_wrapper`, `libnet` и `libcef`. Перед
+сборкой glue скрипт `tools/make_font_atlas.py` генерирует шрифтовый атлас
+оболочки; нужны `python3`, Pillow и DejaVuSans (`IONCORE_FONT` переопределяет
+путь к шрифту). Аппаратный smoke после сборки:
+
+```sh
+cargo run -p ioncore --locked --features cef-shell -- \
+  --browser-smoke https://example.com/ --x11
+```
+
+Обычный `cargo build --workspace` без feature `cef-shell` не требует CEF и
+Python-зависимостей. Сборка CEF по-прежнему выполняется только через
+`tools/build_cef.py` с `-j1 -l1` и `concurrent_links=1`.
+
 ## Пересборка producer lease patch
 
-Патч `osr_producer_lease` (см. `cef/patch/patch.cfg`) применён к рабочему дереву
-и зарегистрирован для будущих sync. Проверка формата на чистом checkout:
+[Инструкция по установке](../native/patches/README.md) описывает все три
+патча. Для проверки уже установленного патча Chromium выполните
 
 ```sh
 cd /home/kila/ioncore-native/chromium/src

@@ -88,6 +88,7 @@ fn pixel_fixture(owner: ExternalOwner) -> Result<(), Box<dyn std::error::Error>>
             &mut encoder,
             &output.create_view(&Default::default()),
             Some(&binding),
+            &gpu.queue,
         );
         encoder.copy_texture_to_buffer(
             output.as_image_copy(),

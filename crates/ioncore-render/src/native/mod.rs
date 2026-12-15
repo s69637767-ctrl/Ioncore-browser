@@ -36,7 +36,10 @@ pub(crate) struct CopyReaper {
 const MAX_COPIES: usize = 3;
 
 impl CopyReaper {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(test, all(target_arch = "x86_64", feature = "cef-osr-probe"))
+    ))]
     pub(crate) fn outstanding(&self) -> usize {
         self.slots.load(Ordering::Acquire)
     }

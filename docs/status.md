@@ -5,7 +5,7 @@
 | Этап | Результат | Статус |
 | --- | --- | --- |
 | 1. Репозиторий | Workspace Rust 2024, lint policy, gitignore, CI Linux/Windows | Опубликован коммит f2d8c15; CI Linux и Windows прошёл |
-| 2. Графика | winit + Surface, GPU worker/compositor, FrameLease state machine, DMA-BUF/Vulkan и DXGI/DX12 consumer | Частичная реализация; Linux native import проверен на GPU, расширение producer CEF ещё отсутствует |
+| 2. Графика | winit + wgpu, CEF OSR, FrameLease, DMA-BUF/Vulkan и DXGI/DX12 consumer | Этап закрыт для стенда Linux/X11 на GTX 1650. Windows GPU и подключение CEF к основному окну остаются отдельными задачами |
 | 3. Сеть / SQLite | Независимые ioncore-net и ioncore-storage: DoH, socket policy, WAL/FTS5/vec0/RRF | Реализованы модули; Chromium/OS enforcement и browser integration ещё не подключены |
 | 4. IPC / вкладки | Критерии изоляции описаны | Реализация не начата |
 | 5. AI / RAG | Критерии памяти и kill-switch описаны | Реализация не начата |
@@ -13,12 +13,10 @@
 
 Бинарник создаёт нативное окно и swapchain, но не запускает Chromium. Безопасность
 сетевого стека, sandbox, изоляция моделей и zero-copy им не обеспечиваются.
-По согласованному изменению порядка независимые модули этапа 3 реализуются
-параллельно с native-подготовкой этапа 2. Этапы 4–6 не начаты.
+Следующий этап подключает сетевой слой и хранилище к приложению. Этапы 4–6 не начаты.
 Сеть описана в [network.md](network.md), БД — в [storage.md](storage.md).
-Публичный CEF не поддерживает описанный в
-[cef-frame-lease.md](cef-frame-lease.md) протокол; требуется расширение CEF /
-Chromium и отдельная проверка native interop на обеих платформах.
+Для [протокола FrameLease](cef-frame-lease.md) требуется сборка CEF с патчами
+Ioncore. Аппаратная проверка выполняется в [отдельном хосте](../native/cef_probe/README.md).
 
 ## Независимые модули этапа 3
 
@@ -71,11 +69,9 @@ readiness через sync_file semaphore / DX12 shared fence. Native completion 
 EndFrameSession очищает показанный кадр и передаёт pending copies потоку очистки;
 это не считается доказательством уничтожения consumer GPU context.
 
-Это consumer-протокол, а не реализованное удержание Chromium capture buffer.
-Нет CEF dependency/runtime, producer extension, экспорта Chromium readiness
-fence или безопасного reclamation после разрыва связи с настоящим CEF.
-Нативные конструкторы требуют unsafe-подтверждения этих гарантий от доверенного
-producer. Сырые дескрипторы публичного OnAcceleratedPaint им не удовлетворяют.
+Нативные конструкторы требуют подтверждения гарантий владения и синхронизации
+от доверенного producer. Сырые дескрипторы публичного `OnAcceleratedPaint`
+им не удовлетворяют. На стенде эти гарантии предоставляет расширение Viz и CEF.
 Требуется отдельная CEF/Chromium сборка; проверенная исходная ревизия CEF —
 `dd46a3761b5389255e1824c81ae1b131459f7cd0`, совместимый Chromium — `143.0.7499.193`.
 Ревизии исходников и depot_tools закреплены в `native/cef-source-lock.json`;
@@ -140,15 +136,20 @@ python3 tools/validate_linux_import.py --output /path/to/persistent/validation
 ошибки или предупреждения слоя даже при успешном exit code теста.
 
 Windows DXGI/DX12 consumer проходит cross-check и Clippy для
-x86_64-pc-windows-msvc. Запуск на Windows GPU, Windows Vulkan import, реальные
-device-loss/OOM, CEF lifetime/disconnect и длительная проверка утечек пока
-не выполнены. До их завершения этап 2 не принят. Независимые модули этапа 3
-реализованы, как описано выше; browser integration остаётся отдельной работой.
+x86_64-pc-windows-msvc. Аппаратный запуск на Windows, CEF под Wayland,
+реальные device-loss/OOM и длительная проверка утечек пока не выполнены.
 
-## Producer lease patch (CEF/Chromium)
+## Приёмка CEF OSR на Linux x86-64, 15 декабря 2026 года
 
-Сервисный путь producer-lease реализован и проверен native-тестами Chromium,
-но CEF interop по-прежнему недоступен:
+Проверены `libcef`, `libcef_dll_wrapper` и ANGLE из одной сборки. В
+`native/patches/` находятся три патча. `cef_osr_lease_api.patch` применяется
+к `chromium/src/cef` и регистрирует `osr_producer_lease.patch` для Chromium
+и `angle_osr_device_layers.patch` для `third_party/angle`. Оба файла кладутся
+в `cef/patch/patches/` перед запуском CEF patcher. Для каждого патча проверены
+прямое и обратное применение с `-p0`. После обновления API через CEF
+`tools/version_manager.py -u` экспериментальный Linux hash в
+`gen/cef/include/cef_api_versions.h` должен быть
+`78c1f2f78b2ca35ef9d2824b56552a94c227b8dc`.
 
 - `FrameLeaseRegistry` в
   `components/viz/service/frame_sinks/video_capture/frame_lease_registry.*`
@@ -156,20 +157,29 @@ device-loss/OOM, CEF lifetime/disconnect и длительная проверк�
   receiver и пула кадров.
 - `FrameSinkManagerImpl` владеет реестром, выдаёт сессии и переживает capturers;
   общая квота слотов и бюджет байт действуют на все сессии и поколения.
-- `Done()` больше не освобождает backing. Освобождение выполняется только
-  `DoneWithReleaseProof` с подтверждённым завершением GPU либо
-  `OnConsumerContextDestroyed` для quarantined записей.
+- CEF передаёт `lease_token`, readiness fence (`sync_file`) и два callback
+  через `cef_accelerated_paint_info_t` размером 352 байта. `release_lease`
+  различает завершённую GPU-копию, неиспользованный кадр и разрыв связи.
 - Обрыв callback pipe переводит запись в `Quarantined` без возврата в пул;
   смена пула увеличивает `generation`, поэтому поздний release не освобождает
   новый кадр.
+- После завершения копий и уничтожения старого `VkDevice` вызов
+  `confirm_lease_teardown` через отдельный `FrameLeaseTeardown` освобождает
+  ровно один кадр. Другие кадры того же поколения остаются в карантине.
 
-Патч оформлен воспроизводимо: `cef/patch/patches/osr_producer_lease.patch`
-зарегистрирован в `cef/patch/patch.cfg` и применяется `patch -p0` на чистом
-checkout закреплённых ревизий (проверено dry-run против `HEAD`). Сборка
-`viz_unittests` и полный прогон 2299 тестов проходят, включая 8 новых lease
-тестов.
+Прошли 11/11 целевых тестов и 2302/2302 `viz_unittests`. Три последовательных
+запуска `native/cef_probe/run.sh` на GTX 1650 (620.85.02, X11) прошли Khronos
+1.4.363 Core Checks и Synchronization без ошибок и предупреждений слоя в двух
+экземплярах Vulkan хоста и трёх экземплярах GPU-процесса. В каждом запуске из 73 импортов
+71 завершился обычным release, два кадра одного поколения пережили disconnect.
+Viz сообщил карантин 2 → 1 → 0. В конце `outstanding=0`, `producer_quarantined=0`,
+software `OnPaint` не вызывался.
 
-Не выполнены и остаются обязательными для включения interop: CEF client
-release API на базе `OnAcceleratedPaint`, аппаратная GPU validation DMA-BUF и
-DXGI/DX12, lifetime/disconnect тесты с реальным consumer context, memory soak
-и Windows GPU прогон.
+После запуска профиля и восьми кадров прогрева на пересозданном устройстве
+стенд измерял FD и RSS хоста на каждом из 60 кадров. Во всех трёх прогонах
+FD остались 793 → 793, пиковый прирост RSS составил 72, 68 и 68 КиБ при лимите
+16 МиБ. За весь срок от входа в хост до возврата из `CefShutdown` счётчик
+FD изменился с 3 до 612. Эта диагностическая пара включает инициализацию CEF.
+Замеры за 60 кадров не доказывают освобождение всех ресурсов при выходе.
+Стенд загружает локальную `data:`-страницу с отключённым sandbox и сетевой
+службой внутри хоста. Эти параметры не применяются в основном приложении.

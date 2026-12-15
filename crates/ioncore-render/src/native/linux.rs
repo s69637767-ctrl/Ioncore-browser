@@ -586,4 +586,4 @@ fn vk_error(error: vk::Result) -> RenderError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

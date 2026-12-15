@@ -1,0 +1,15 @@
+diff --git src/libANGLE/renderer/vulkan/vk_renderer.cpp src/libANGLE/renderer/vulkan/vk_renderer.cpp
+index 2942a86762081907dd7849f43fbbfb9b208b72aa..c7236ee89421fe5c5dcea0ab2aca89d40b4e3707 100644
+--- src/libANGLE/renderer/vulkan/vk_renderer.cpp
++++ src/libANGLE/renderer/vulkan/vk_renderer.cpp
+@@ -4467,8 +4467,8 @@ angle::Result Renderer::createDeviceAndQueue(vk::ErrorContext *context, uint32_t
+     createInfo.flags                 = 0;
+     createInfo.queueCreateInfoCount  = queueCreateInfoCount;
+     createInfo.pQueueCreateInfos     = queueCreateInfo;
+-    createInfo.enabledLayerCount     = static_cast<uint32_t>(mEnabledDeviceLayerNames.size());
+-    createInfo.ppEnabledLayerNames   = mEnabledDeviceLayerNames.data();
++    createInfo.enabledLayerCount     = 0;
++    createInfo.ppEnabledLayerNames   = nullptr;
+     createInfo.enabledExtensionCount = static_cast<uint32_t>(mEnabledDeviceExtensions.size());
+     createInfo.ppEnabledExtensionNames =
+         mEnabledDeviceExtensions.empty() ? nullptr : mEnabledDeviceExtensions.data();

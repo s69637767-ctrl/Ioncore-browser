@@ -1,5 +1,140 @@
+diff --git chrome/browser/devtools/devtools_eye_dropper.cc chrome/browser/devtools/devtools_eye_dropper.cc
+index 78e13b15f654eb64eb16b2f5cbe9d820e3e7af86..a2e55c29d628de2ea8371bba1275c9d3b7fe2420 100644
+--- chrome/browser/devtools/devtools_eye_dropper.cc
++++ chrome/browser/devtools/devtools_eye_dropper.cc
+@@ -285,6 +285,7 @@ void DevToolsEyeDropper::OnFrameCaptured(
+     ::media::mojom::VideoBufferHandlePtr data,
+     ::media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   gfx::Size view_size = host_->GetView()->GetViewBounds().size();
+diff --git chrome/browser/devtools/devtools_eye_dropper.h chrome/browser/devtools/devtools_eye_dropper.h
+index e0f979c7ffc8aa2a0fb9fdfd16a9f43fe2d96f3c..7702aa481e76eaf3d696882a860b6c03174c2795 100644
+--- chrome/browser/devtools/devtools_eye_dropper.h
++++ chrome/browser/devtools/devtools_eye_dropper.h
+@@ -52,6 +52,7 @@ class DevToolsEyeDropper : public content::WebContentsObserver,
+       ::media::mojom::VideoBufferHandlePtr data,
+       ::media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnNewCaptureVersion(
+diff --git chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.cc chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.cc
+index 1fff66e44dbb29a26c0810b4c1817ce2c4881cce..01b2f388b6b22b448345df29f94e6212edf6da0c 100644
+--- chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.cc
++++ chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.cc
+@@ -97,6 +97,7 @@ void BackgroundThumbnailVideoCapturer::OnFrameCaptured(
+     ::media::mojom::VideoBufferHandlePtr data,
+     ::media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    ::viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<::viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+diff --git chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.h chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.h
+index fb115cc9524983917e770107db434e5a10450a33..7c3f29d645ef2afd5158fc3500a1c15f055f56d1 100644
+--- chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.h
++++ chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.h
+@@ -44,6 +44,7 @@ class BackgroundThumbnailVideoCapturer
+       ::media::mojom::VideoBufferHandlePtr data,
+       ::media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      ::viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<::viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnNewCaptureVersion(
+diff --git chromeos/ash/services/recording/recording_service.cc chromeos/ash/services/recording/recording_service.cc
+index 12c51e5f5d7d0a8df6ab6b95b3351f1cdb12af62..d35e2753d997b70060ac6bbc68712a931c43e1db 100644
+--- chromeos/ash/services/recording/recording_service.cc
++++ chromeos/ash/services/recording/recording_service.cc
+@@ -346,6 +346,7 @@ void RecordingService::OnFrameCaptured(
+     media::mojom::VideoBufferHandlePtr data,
+     media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   DCHECK_CALLED_ON_VALID_THREAD(main_thread_checker_);
+diff --git chromeos/ash/services/recording/recording_service.h chromeos/ash/services/recording/recording_service.h
+index 03d04ee97c0906031dc73144d62dd2b3dea4a6ff..f881bb4245b92266ded8b03fa1aee1c8511f962d 100644
+--- chromeos/ash/services/recording/recording_service.h
++++ chromeos/ash/services/recording/recording_service.h
+@@ -104,6 +104,7 @@ class RecordingService : public mojom::RecordingService,
+       media::mojom::VideoBufferHandlePtr data,
+       media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnNewCaptureVersion(
+diff --git components/viz/common/frame_sinks/blit_request.h components/viz/common/frame_sinks/blit_request.h
+index aac13294fee95a8159d4a7712e3c5501a050d943..987522e97213d68512cbe492110bbd84e31979bf 100644
+--- components/viz/common/frame_sinks/blit_request.h
++++ components/viz/common/frame_sinks/blit_request.h
+@@ -104,6 +104,8 @@ class VIZ_COMMON_EXPORT BlitRequest {
+     return populates_gpu_memory_buffer_;
+   }
+ 
++  bool require_external_release = false;
++
+   // Appends a new `BlendBitmap` request to this blit request.
+   // |source_region| is expressed in |image|'s coordinate system
+   // (i.e. 0,0 width x height rectangle). |destination_region| is expressed
+diff --git components/viz/common/frame_sinks/copy_output_result.h components/viz/common/frame_sinks/copy_output_result.h
+index a3bb61ab5dc421b29f5a5e6af46e77a5605f1ca5..eb49c07445108dc4456379605b060d9ee39162ce 100644
+--- components/viz/common/frame_sinks/copy_output_result.h
++++ components/viz/common/frame_sinks/copy_output_result.h
+@@ -97,6 +97,14 @@ class VIZ_COMMON_EXPORT CopyOutputResult {
+   // valid references.
+   bool IsEmpty() const;
+ 
++  struct ExternalRelease {
++    uint32_t queue_family = 0;
++    int64_t drm_major = -1;
++    int64_t drm_minor = -1;
++  };
++
++  ExternalRelease external_release;
++
+   // Returns the format of this result.
+   Format format() const { return format_; }
+   // Returns the destination of this result.
+diff --git components/viz/host/client_frame_sink_video_capturer.cc components/viz/host/client_frame_sink_video_capturer.cc
+index d8900ae9ebe4e40c17f55c938ab79b73599047ae..47ca6be0c9b5e8987c842f0f3f6deb7a0c252048 100644
+--- components/viz/host/client_frame_sink_video_capturer.cc
++++ components/viz/host/client_frame_sink_video_capturer.cc
+@@ -168,12 +168,13 @@ void ClientFrameSinkVideoCapturer::OnFrameCaptured(
+     media::mojom::VideoBufferHandlePtr data,
+     media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+   consumer_->OnFrameCaptured(std::move(data), std::move(info), content_rect,
+-                             std::move(callbacks));
++                             std::move(lease), std::move(callbacks));
+ }
+ 
+ void ClientFrameSinkVideoCapturer::OnFrameWithEmptyRegionCapture() {
+diff --git components/viz/host/client_frame_sink_video_capturer.h components/viz/host/client_frame_sink_video_capturer.h
+index 2fde9abef07e90ce41f7dbac4d7fbcd2bcedda3d..64cd8624ad7b327352af53fa52a2fc6a6c50b602 100644
+--- components/viz/host/client_frame_sink_video_capturer.h
++++ components/viz/host/client_frame_sink_video_capturer.h
+@@ -130,6 +130,7 @@ class VIZ_HOST_EXPORT ClientFrameSinkVideoCapturer
+       media::mojom::VideoBufferHandlePtr data,
+       media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) final;
+   void OnNewCaptureVersion(const media::CaptureVersion& capture_version) final;
 diff --git components/viz/service/BUILD.gn components/viz/service/BUILD.gn
-index da33fa857f..9c438f7b18 100644
+index da33fa857f85484853d14f24d0601f4c284fd67a..143f82e6979ccfec9c28223327d4b225ab9e2345 100644
 --- components/viz/service/BUILD.gn
 +++ components/viz/service/BUILD.gn
 @@ -204,6 +204,8 @@ viz_component("service") {
@@ -11,7 +146,7 @@ index da33fa857f..9c438f7b18 100644
      "frame_sinks/video_capture/frame_sink_video_capturer_impl.cc",
      "frame_sinks/video_capture/frame_sink_video_capturer_impl.h",
      "frame_sinks/video_capture/frame_sink_video_capturer_manager.h",
-@@ -629,6 +633,7 @@ viz_source_set("unit_tests") {
+@@ -629,6 +631,7 @@ viz_source_set("unit_tests") {
      "frame_sinks/frame_sink_manager_unittest.cc",
      "frame_sinks/surface_references_unittest.cc",
      "frame_sinks/surface_synchronization_unittest.cc",
@@ -19,8 +154,318 @@ index da33fa857f..9c438f7b18 100644
      "frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc",
      "frame_sinks/video_capture/shared_memory_video_frame_pool_unittest.cc",
      "frame_sinks/video_capture/video_capture_overlay_unittest.cc",
+diff --git components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
+index 0d4eb4aef64144618a71524f7162a514f3949339..d08cf357165f78567045e88e4eca29cea7069752 100644
+--- components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
++++ components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
+@@ -18,6 +18,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/ptr_util.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/notreached.h"
+@@ -105,6 +106,12 @@
+ #include "components/viz/service/display_embedder/skia_output_device_dcomp.h"
+ #endif
+ 
++#include "third_party/skia/include/gpu/MutableTextureState.h"
++
++#if BUILDFLAG(IS_LINUX)
++#include <sys/sysmacros.h>
++#endif
++
+ #if BUILDFLAG(ENABLE_VULKAN)
+ #include "components/viz/service/display_embedder/skia_output_device_vulkan.h"
+ #include "gpu/vulkan/vulkan_device_queue.h"
+@@ -113,6 +120,7 @@
+ #include "gpu/vulkan/vulkan_implementation.h"
+ #include "gpu/vulkan/vulkan_util.h"
+ #include "third_party/skia/include/gpu/ganesh/vk/GrVkBackendSemaphore.h"
++#include "third_party/skia/include/gpu/vk/VulkanMutableTextureState.h"
+ #if BUILDFLAG(IS_ANDROID)
+ #include "components/viz/service/display_embedder/skia_output_device_vulkan_secondary_cb.h"
+ #endif
+@@ -1034,8 +1042,41 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutputRGBAInTexture(
+                                  request->scale_from().y());
+   }
+ 
+-  scoped_write->surface()->wait(begin_semaphores.size(),
+-                                begin_semaphores.data());
++  const bool leased = request->has_blit_request() &&
++                      request->blit_request().require_external_release;
++  [[maybe_unused]] const bool waits_ok =
++      begin_semaphores.empty() ||
++      scoped_write->surface()->wait(begin_semaphores.size(),
++                                    begin_semaphores.data(),
++                                    /*deleteSemaphoresAfterWait=*/false);
++  std::unique_ptr<skgpu::MutableTextureState> release_state;
++  CopyOutputResult::ExternalRelease external_release;
++  if (leased) {
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_VULKAN)
++    if (waits_ok && is_using_vulkan() && gr_context() &&
++        request->blit_request().populates_gpu_memory_buffer()) {
++      const auto drm = vulkan_context_provider_->GetDeviceQueue()->drm_device_id();
++      if (drm) {
++        release_state = scoped_write->TakeExternalRelease();
++        if (release_state) {
++          external_release.queue_family =
++              skgpu::MutableTextureStates::GetVkQueueFamilyIndex(*release_state);
++          external_release.drm_major = major(drm);
++          external_release.drm_minor = minor(drm);
++        }
++      }
++    }
++#endif
++    if (!release_state) {
++      FlushSurface(scoped_write->surface(), end_semaphores, scoped_write.get());
++      if (gr_context()) {
++        gr_context()->submit();
++      } else if (scoped_write->NeedGraphiteContextSubmit()) {
++        graphite_shared_context()->submit();
++      }
++      return;
++    }
++  }
+ 
+   gfx::Point dest_origin;
+   if (request->has_blit_request()) {
+@@ -1056,7 +1097,7 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutputRGBAInTexture(
+                         request->blit_request());
+   }
+ 
+-  bool should_submit_gr_context = !end_semaphores.empty();
++  bool should_submit_gr_context = gr_context() && (leased || !end_semaphores.empty());
+ 
+   // If we are not the ones allocating the textures, they may come from a
+   // GMB, in which case we need to delay sending the results until we
+@@ -1081,6 +1122,7 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutputRGBAInTexture(
+     readback_context = std::make_unique<ReadbackContextTexture>(
+         weak_ptr_, std::move(request), geometry.result_selection, mailbox,
+         color_space);
++    readback_context->external_release = external_release;
+   }
+ 
+   bool flush_succeeded = false;
+@@ -1089,12 +1131,17 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutputRGBAInTexture(
+         scoped_write->surface(), end_semaphores, scoped_write.get(),
+         should_wait_for_gpu_work ? &ReadbackContextTexture::OnMailboxReady
+                                  : nullptr,
+-        /*graphite_finished_proc=*/nullptr, readback_context.release());
++        /*graphite_finished_proc=*/nullptr, readback_context.release(),
++        release_state.get());
+   } else {
+     CHECK(graphite_shared_context());
+     skgpu::graphite::GpuFinishedProc graphite_proc =
+         [](void* context, skgpu::CallbackResult result) {
+-          ReadbackContextTexture::OnMailboxReady(context);
++          if (result == skgpu::CallbackResult::kSuccess) {
++            ReadbackContextTexture::OnMailboxReady(context);
++          } else {
++            ReadbackContextTexture::OnMailboxFailed(context);
++          }
+         };
+     flush_succeeded = FlushSurface(
+         scoped_write->surface(), end_semaphores, scoped_write.get(),
+@@ -1188,25 +1235,79 @@ bool SkiaOutputSurfaceImplOnGpu::FlushSurface(
+     gpu::SkiaImageRepresentation::ScopedWriteAccess* scoped_write_access,
+     GrGpuFinishedProc ganesh_finished_proc,
+     skgpu::graphite::GpuFinishedProc graphite_finished_proc,
+-    void* finished_context) {
++    void* finished_context,
++    const skgpu::MutableTextureState* end_state) {
+   gl::ScopedProgressReporter scoped_process_reporter(
+       context_state_->progress_reporter());
+   if (gr_context()) {
++    struct CompletionState {
++      base::WeakPtr<SkiaOutputSurfaceImplOnGpu> surface;
++      void* context = nullptr;
++      GrGpuFinishedProc finished_proc = nullptr;
++      bool flush_checked = false;
++      bool flush_succeeded = false;
++      bool submitted = false;
++      bool submit_succeeded = false;
++      bool finished = false;
++      bool delivered = false;
++
++      void MaybeComplete() {
++        if (delivered || !flush_checked ||
++            (flush_succeeded && (!submitted || (submit_succeeded && !finished)))) {
++          return;
++        }
++        delivered = true;
++        if (flush_succeeded && submit_succeeded && surface &&
++            !surface->was_context_lost() && surface->gr_context() &&
++            !surface->gr_context()->abandoned()) {
++          finished_proc(context);
++        } else {
++          ReadbackContextTexture::OnMailboxFailed(context);
++        }
++      }
++    };
++    std::shared_ptr<CompletionState> completion;
+     GrFlushInfo flush_info;
+     flush_info.fNumSemaphores = end_semaphores.size();
+     flush_info.fSignalSemaphores = end_semaphores.data();
+-    flush_info.fFinishedProc = ganesh_finished_proc;
+-    flush_info.fFinishedContext = finished_context;
++    if (ganesh_finished_proc) {
++      completion = std::make_shared<CompletionState>();
++      completion->surface = weak_ptr_;
++      completion->context = finished_context;
++      completion->finished_proc = ganesh_finished_proc;
++      flush_info.fSubmittedContext =
++          new std::shared_ptr<CompletionState>(completion);
++      flush_info.fSubmittedProc = [](void* context, bool success) {
++        auto owner = base::WrapUnique(
++            static_cast<std::shared_ptr<CompletionState>*>(context));
++        (*owner)->submitted = true;
++        (*owner)->submit_succeeded = success;
++        (*owner)->MaybeComplete();
++      };
++      gpu::AddCleanupTaskForSkiaFlush(base::BindOnce(
++          [](std::shared_ptr<CompletionState> state) {
++            state->finished = true;
++            state->MaybeComplete();
++          }, completion), &flush_info);
++    }
+     gpu::AddVulkanCleanupTaskForSkiaFlush(vulkan_context_provider_,
+                                           &flush_info);
+     GrSemaphoresSubmitted flush_result =
+-        surface ? gr_context()->flush(surface, flush_info)
++        surface ? gr_context()->flush(surface, flush_info, end_state)
+                 : gr_context()->flush(flush_info);
+     if (scoped_write_access) {
+       scoped_write_access->ApplyBackendSurfaceEndState();
+     }
+-    return flush_result == GrSemaphoresSubmitted::kYes ||
+-           end_semaphores.empty();
++    const bool succeeded =
++        (flush_result == GrSemaphoresSubmitted::kYes ||
++         (!completion && end_semaphores.empty())) &&
++        !context_state_->context_lost() && gr_context() && !gr_context()->abandoned();
++    if (completion) {
++      completion->flush_checked = true;
++      completion->flush_succeeded = succeeded;
++      completion->MaybeComplete();
++    }
++    return succeeded;
+   }
+ 
+   CHECK(graphite_recorder());
+@@ -1219,6 +1320,9 @@ bool SkiaOutputSurfaceImplOnGpu::FlushSurface(
+     info.fFinishedProc = graphite_finished_proc;
+     return graphite_shared_context()->insertRecording(info);
+   }
++  if (graphite_finished_proc) {
++    graphite_finished_proc(finished_context, skgpu::CallbackResult::kFailed);
++  }
+   return false;
+ }
+ 
+@@ -1482,7 +1586,7 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutputNV12(
+     ++num_readbacks_pending_;
+   }
+ 
+-  bool should_submit_gr_context = !mailbox_access_data.end_semaphores.empty();
++  bool should_submit_gr_context = gr_context() && !mailbox_access_data.end_semaphores.empty();
+   mailbox_access_data.representation->SetCleared();
+ 
+   if (gr_context()) {
+@@ -1504,7 +1608,11 @@ void SkiaOutputSurfaceImplOnGpu::CopyOutputNV12(
+     CHECK(graphite_shared_context());
+     skgpu::graphite::GpuFinishedProc graphite_proc =
+         [](void* context, skgpu::CallbackResult result) {
+-          ReadbackContextTexture::OnMailboxReady(context);
++          if (result == skgpu::CallbackResult::kSuccess) {
++            ReadbackContextTexture::OnMailboxReady(context);
++          } else {
++            ReadbackContextTexture::OnMailboxFailed(context);
++          }
+         };
+     flush_succeeded =
+         FlushSurface(nullptr, mailbox_access_data.end_semaphores,
+diff --git components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h
+index dfe125cfd807da4d14a49654e3cf767ddd4ae176..cf74b0f4448f4d072ba55eefd0f924d73bbf9232 100644
+--- components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h
++++ components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.h
+@@ -430,7 +430,8 @@ class SkiaOutputSurfaceImplOnGpu
+       gpu::SkiaImageRepresentation::ScopedWriteAccess* scoped_write_access,
+       GrGpuFinishedProc ganesh_finished_proc = nullptr,
+       skgpu::graphite::GpuFinishedProc graphite_finished_proc = nullptr,
+-      void* finished_context = nullptr);
++      void* finished_context = nullptr,
++      const skgpu::MutableTextureState* end_state = nullptr);
+ 
+   // Begins access to the CopyOutputRequest destination shared image. If request
+   // has `BlitRequest` then specified mailbox will be accessed. Otherwise a new
+diff --git components/viz/service/display_embedder/skia_render_copy_results.cc components/viz/service/display_embedder/skia_render_copy_results.cc
+index 207e93d319f044b0d76a97bff8f44c5dab7149bf..4c8e25f4e8cafdd4d304f5f7586a51ecc6cc8518 100644
+--- components/viz/service/display_embedder/skia_render_copy_results.cc
++++ components/viz/service/display_embedder/skia_render_copy_results.cc
+@@ -175,20 +175,31 @@ ReadbackContextTexture::~ReadbackContextTexture() = default;
+ 
+ void ReadbackContextTexture::OnMailboxReady(GrGpuFinishedContext c) {
+   auto context = base::WrapUnique(static_cast<ReadbackContextTexture*>(c));
+-  context->OnMailboxReadyInternal();
++  context->OnMailboxReadyInternal(true);
+   // `context` is destroyed when this goes out of scope.
+ }
+ 
+-void ReadbackContextTexture::OnMailboxReadyInternal() {
++void ReadbackContextTexture::OnMailboxFailed(GrGpuFinishedContext c) {
++  auto context = base::WrapUnique(static_cast<ReadbackContextTexture*>(c));
++  context->OnMailboxReadyInternal(false);
++}
++
++void ReadbackContextTexture::OnMailboxReadyInternal(bool success) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+ 
+   if (impl_on_gpu_) {
+     impl_on_gpu_->ReadbackDone();
+   }
+ 
+-  request_->SendResult(std::make_unique<CopyOutputSharedImageResult>(
++  if (!success || !impl_on_gpu_ || impl_on_gpu_->was_context_lost()) {
++    return;
++  }
++
++  auto result = std::make_unique<CopyOutputSharedImageResult>(
+       request_->result_format(), result_rect_, mailbox_, color_space_,
+-      "OnMailboxReadyInternal", ReleaseCallback()));
++      "OnMailboxReadyInternal", ReleaseCallback());
++  result->external_release = external_release;
++  request_->SendResult(std::move(result));
+ }
+ 
+ CopyOutputResultSkiaYUV::CopyOutputResultSkiaYUV(
+diff --git components/viz/service/display_embedder/skia_render_copy_results.h components/viz/service/display_embedder/skia_render_copy_results.h
+index 5a12b132d4886c960bd413de6cc48f8a301315ac..6d310632f931e560fc51695ea06a89ec4c5c9a08 100644
+--- components/viz/service/display_embedder/skia_render_copy_results.h
++++ components/viz/service/display_embedder/skia_render_copy_results.h
+@@ -109,6 +109,7 @@ class ReadbackContextTexture {
+  public:
+   // Will be called with `ReadbackContextTexture*`:
+   static void OnMailboxReady(GrGpuFinishedContext context);
++  static void OnMailboxFailed(GrGpuFinishedContext context);
+ 
+   ReadbackContextTexture(base::WeakPtr<SkiaOutputSurfaceImplOnGpu> impl_on_gpu,
+                          std::unique_ptr<CopyOutputRequest> request,
+@@ -117,8 +118,10 @@ class ReadbackContextTexture {
+                          const gfx::ColorSpace& color_space);
+   ~ReadbackContextTexture();
+ 
++  CopyOutputResult::ExternalRelease external_release;
++
+  private:
+-  void OnMailboxReadyInternal();
++  void OnMailboxReadyInternal(bool success);
+ 
+   // Needed to notify `SkiaOutputSurfaceImplOnGpu` that readback has completed.
+   // GPU work is not a readback, but we rely on the same mechanism for nudging
 diff --git components/viz/service/frame_sinks/frame_sink_manager_impl.cc components/viz/service/frame_sinks/frame_sink_manager_impl.cc
-index a98238eb9e..aeefda8791 100644
+index a98238eb9e3f9bc95f808b78b1272539dde37321..aeefda8791ec8f5ca78dabb110cb9d6988aeeaf3 100644
 --- components/viz/service/frame_sinks/frame_sink_manager_impl.cc
 +++ components/viz/service/frame_sinks/frame_sink_manager_impl.cc
 @@ -39,6 +39,7 @@
@@ -70,7 +515,7 @@ index a98238eb9e..aeefda8791 100644
      const FrameSinkId& child_frame_sink_id,
      const FrameSinkId& search_frame_sink_id) const {
 diff --git components/viz/service/frame_sinks/frame_sink_manager_impl.h components/viz/service/frame_sinks/frame_sink_manager_impl.h
-index 4c47d654f9..550424eed0 100644
+index 4c47d654f90f8b54ef5dd31af27aa12c285e967f..550424eed040d39ac50bf6b14a580e5af6f74cce 100644
 --- components/viz/service/frame_sinks/frame_sink_manager_impl.h
 +++ components/viz/service/frame_sinks/frame_sink_manager_impl.h
 @@ -35,6 +35,7 @@
@@ -109,17 +554,16 @@ index 4c47d654f9..550424eed0 100644
        video_capturers_;
 diff --git components/viz/service/frame_sinks/video_capture/frame_lease_registry.cc components/viz/service/frame_sinks/video_capture/frame_lease_registry.cc
 new file mode 100644
-index 0000000000..a7b92f9b89
+index 0000000000000000000000000000000000000000..23840e8ff8fd92719b57067c405319aafa73b224
 --- /dev/null
 +++ components/viz/service/frame_sinks/video_capture/frame_lease_registry.cc
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,154 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "components/viz/service/frame_sinks/video_capture/frame_lease_registry.h"
 +
-+#include <iterator>
 +#include <utility>
 +
 +#include "base/check.h"
@@ -233,17 +677,14 @@ index 0000000000..a7b92f9b89
 +  }
 +}
 +
-+size_t FrameLeaseRegistry::OnConsumerContextDestroyed(uint64_t session,
-+                                                      uint64_t generation) {
-+  size_t erased = 0;
-+  for (auto it = records_.begin(); it != records_.end();) {
-+    const bool matches = it->first.session == session &&
-+                         it->first.generation == generation &&
-+                         it->second.state == FrameLeaseState::kQuarantined;
-+    it = matches ? Erase(it) : std::next(it);
-+    erased += matches ? 1 : 0;
++bool FrameLeaseRegistry::OnConsumerContextDestroyed(FrameLeaseKey key) {
++  const auto it = records_.find(key);
++  if (it == records_.end() ||
++      it->second.state != FrameLeaseState::kQuarantined) {
++    return false;
 +  }
-+  return erased;
++  Erase(it);
++  return true;
 +}
 +
 +std::optional<FrameLeaseState> FrameLeaseRegistry::StateFor(
@@ -273,10 +714,10 @@ index 0000000000..a7b92f9b89
 +}  // namespace viz
 diff --git components/viz/service/frame_sinks/video_capture/frame_lease_registry.h components/viz/service/frame_sinks/video_capture/frame_lease_registry.h
 new file mode 100644
-index 0000000000..192d52d860
+index 0000000000000000000000000000000000000000..a2266b51d1160396549755f38fd04e44b947d819
 --- /dev/null
 +++ components/viz/service/frame_sinks/video_capture/frame_lease_registry.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,132 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -376,9 +817,7 @@ index 0000000000..192d52d860
 +  // proof.gpu_complete. Quarantined records are never released here.
 +  bool AcknowledgeReleased(FrameLeaseKey key, FrameReleaseProof proof);
 +
-+  // Releases quarantined records of the matching session/generation after the
-+  // consumer context has been confirmed destroyed. Returns the erased count.
-+  size_t OnConsumerContextDestroyed(uint64_t session, uint64_t generation);
++  bool OnConsumerContextDestroyed(FrameLeaseKey key);
 +
 +  std::optional<FrameLeaseState> StateFor(FrameLeaseKey key) const;
 +  size_t outstanding_leases() const { return records_.size(); }
@@ -413,10 +852,10 @@ index 0000000000..192d52d860
 +#endif  // COMPONENTS_VIZ_SERVICE_FRAME_SINKS_VIDEO_CAPTURE_FRAME_LEASE_REGISTRY_H_
 diff --git components/viz/service/frame_sinks/video_capture/frame_lease_registry_unittest.cc components/viz/service/frame_sinks/video_capture/frame_lease_registry_unittest.cc
 new file mode 100644
-index 0000000000..1a44bcbf38
+index 0000000000000000000000000000000000000000..a4aa1ebb46ffc31c34ce1db3305c05687875b6fb
 --- /dev/null
 +++ components/viz/service/frame_sinks/video_capture/frame_lease_registry_unittest.cc
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,252 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -531,11 +970,11 @@ index 0000000000..1a44bcbf38
 +  EXPECT_FALSE(registry_.TryRetain(Key(1, 1, 2), 4 * kBytes, MakeFrame()));
 +
 +  // Destruction of another session/generation frees nothing.
-+  EXPECT_EQ(registry_.OnConsumerContextDestroyed(2, 1), 0u);
-+  EXPECT_EQ(registry_.OnConsumerContextDestroyed(1, 2), 0u);
++  EXPECT_FALSE(registry_.OnConsumerContextDestroyed(Key(2, 1, 1)));
++  EXPECT_FALSE(registry_.OnConsumerContextDestroyed(Key(1, 2, 1)));
 +
 +  // Only the matching context destruction releases the quarantined frame.
-+  EXPECT_EQ(registry_.OnConsumerContextDestroyed(1, 1), 1u);
++  EXPECT_TRUE(registry_.OnConsumerContextDestroyed(key));
 +  EXPECT_EQ(registry_.outstanding_leases(), 0u);
 +  EXPECT_FALSE(registry_.StateFor(key).has_value());
 +}
@@ -546,9 +985,74 @@ index 0000000000..1a44bcbf38
 +  EXPECT_TRUE(registry_.TryRetain(Key(1, 1, 2), kBytes, MakeFrame()));
 +  registry_.MarkQuarantined(Key(1, 1, 2));
 +
-+  EXPECT_EQ(registry_.OnConsumerContextDestroyed(1, 1), 1u);
++  EXPECT_TRUE(registry_.OnConsumerContextDestroyed(Key(1, 1, 2)));
 +  EXPECT_EQ(registry_.StateFor(Key(1, 1, 1)), FrameLeaseState::kSubmitted);
 +  EXPECT_FALSE(registry_.StateFor(Key(1, 1, 2)).has_value());
++}
++
++TEST_F(FrameLeaseRegistryTest, TeardownProofIsBoundToOneAbandonedFrame) {
++  const auto first = Key(9, 2, 1);
++  const auto second = Key(9, 2, 2);
++  auto frame = MakeFrame();
++  auto neighbor = MakeFrame();
++  ASSERT_TRUE(registry_.TryRetain(first, kBytes, frame));
++  ASSERT_TRUE(registry_.TryRetain(second, kBytes, neighbor));
++  EXPECT_FALSE(registry_.OnConsumerContextDestroyed(first));
++  registry_.MarkQuarantined(first);
++  registry_.MarkQuarantined(second);
++  EXPECT_FALSE(registry_.OnConsumerContextDestroyed(Key(9, 1, 1)));
++  EXPECT_TRUE(registry_.OnConsumerContextDestroyed(first));
++  EXPECT_FALSE(registry_.OnConsumerContextDestroyed(first));
++  EXPECT_TRUE(frame->HasOneRef());
++  EXPECT_FALSE(neighbor->HasOneRef());
++  EXPECT_EQ(registry_.quarantined_leases(), 1u);
++  EXPECT_EQ(registry_.retained_bytes(), kBytes);
++  EXPECT_TRUE(registry_.OnConsumerContextDestroyed(second));
++  EXPECT_TRUE(neighbor->HasOneRef());
++  EXPECT_EQ(registry_.outstanding_leases(), 0u);
++}
++
++TEST_F(FrameLeaseRegistryTest, PipeLossKeepsOriginalFrameAlive) {
++  const auto key = Key(7, 3, 1);
++  bool destroyed = false;
++  auto frame = MakeFrame();
++  frame->AddDestructionObserver(base::BindOnce(
++      [](bool* value) { *value = true; }, &destroyed));
++  ASSERT_TRUE(registry_.TryRetain(key, kBytes, std::move(frame)));
++  {
++    InFlightFrameDelivery delivery(
++        base::BindOnce([] {}),
++        base::BindOnce([](const media::VideoCaptureFeedback&) {}),
++        base::BindOnce([](mojom::FrameReleaseProofPtr) { ADD_FAILURE(); }),
++        base::BindOnce(&FrameLeaseRegistry::MarkQuarantined,
++                       registry_.GetWeakPtr(), key));
++    delivery.DoneWithReleaseProof(mojom::FrameReleaseProof::New());
++    delivery.DoneWithReleaseProof(mojom::FrameReleaseProof::New(true, true));
++    delivery.Done();
++    delivery.DoneWithReleaseProof(mojom::FrameReleaseProof::New(false, true));
++  }
++  EXPECT_FALSE(destroyed);
++  EXPECT_EQ(registry_.quarantined_leases(), 1u);
++  EXPECT_FALSE(registry_.OnConsumerContextDestroyed(Key(7, 4, 1)));
++  EXPECT_FALSE(destroyed);
++  EXPECT_TRUE(registry_.OnConsumerContextDestroyed(key));
++  EXPECT_TRUE(destroyed);
++}
++
++TEST(InFlightFrameDeliveryTest, UnusedIsDistinctFromGpuCompletion) {
++  int releases = 0;
++  InFlightFrameDelivery delivery(
++      base::BindOnce([] {}),
++      base::BindOnce([](const media::VideoCaptureFeedback&) {}),
++      base::BindOnce([](int* count, mojom::FrameReleaseProofPtr proof) {
++        EXPECT_TRUE(proof->unused);
++        EXPECT_FALSE(proof->gpu_complete);
++        ++*count;
++      }, &releases),
++      base::BindOnce([] { ADD_FAILURE(); }));
++  delivery.DoneWithReleaseProof(mojom::FrameReleaseProof::New(false, true));
++  delivery.DoneWithReleaseProof(mojom::FrameReleaseProof::New(true, false));
++  EXPECT_EQ(releases, 1);
 +}
 +
 +TEST(FrameLeaseStateTest, RegistryOutlivesCapturerLeaseRecords) {
@@ -605,16 +1109,77 @@ index 0000000000..1a44bcbf38
 +}  // namespace
 +}  // namespace viz
 diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
-index d4103fa5ba..a3bb04caaa 100644
+index d4103fa5bad9453c6ad7fcbd6ed7db1c152bc669..1bb3bf656db2f85f0c9e40e039d412e320435ecc 100644
 --- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
 +++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
-@@ -463,6 +463,16 @@ void FrameSinkVideoCapturerImpl::Start(
-       pixel_format_, kFramePoolCapacity, buffer_format_preference_,
+@@ -76,6 +76,24 @@ namespace viz {
+ 
+ namespace {
+ 
++class FrameLeaseTeardown final : public mojom::FrameLeaseTeardown {
++ public:
++  FrameLeaseTeardown(base::WeakPtr<FrameLeaseRegistry> registry,
++                     FrameLeaseKey key)
++      : registry_(std::move(registry)), key_(key) {}
++
++  void ConfirmContextDestroyed() override {
++    if (registry_) {
++      registry_->OnConsumerContextDestroyed(key_);
++      registry_.reset();
++    }
++  }
++
++ private:
++  base::WeakPtr<FrameLeaseRegistry> registry_;
++  const FrameLeaseKey key_;
++};
++
+ // The largest Rect possible.
+ constexpr gfx::Rect kMaxRect = gfx::Rect(0,
+                                          0,
+@@ -314,6 +332,10 @@ void FrameSinkVideoCapturerImpl::SetFormat(media::VideoPixelFormat format) {
+   }
+ 
+   if (format_changed) {
++    if (video_capture_started_ && frame_lease_registry_) {
++      Stop();
++      return;
++    }
+     // We can safely do nothing and let Start to create the buffer lazily if we
+     // are not in mid-capture.
+     if (video_capture_started_) {
+@@ -451,7 +473,18 @@ void FrameSinkVideoCapturerImpl::Start(
+     Stop();
+   }
+ 
+-  buffer_format_preference_ = buffer_format_preference;
++  const bool leased = buffer_format_preference ==
++                      mojom::BufferFormatPreference::kLeasedGpuMemoryBuffer;
++  frame_lease_registry_ = leased ? frame_sink_manager_->GetFrameLeaseRegistry()
++                                 : nullptr;
++  if (leased && (!frame_lease_registry_ || pixel_format_ != media::PIXEL_FORMAT_ARGB ||
++                 !gmb_video_frame_pool_context_provider_)) {
++    mojo::Remote<mojom::FrameSinkVideoConsumer>(std::move(consumer))->OnStopped();
++    return;
++  }
++  buffer_format_preference_ = leased
++      ? mojom::BufferFormatPreference::kPreferGpuMemoryBuffer
++      : buffer_format_preference;
+ 
+   TRACE_EVENT_INSTANT("gpu.capture", "Start", "buffer_format_preference",
+                       buffer_format_preference);
+@@ -460,9 +493,20 @@ void FrameSinkVideoCapturerImpl::Start(
+   MarkFrame(nullptr);
+ 
+   frame_pool_ = GetVideoFramePoolForFormat(
+-      pixel_format_, kFramePoolCapacity, buffer_format_preference_,
++      pixel_format_, kFramePoolCapacity,
++      leased ? mojom::BufferFormatPreference::kPreferSharedImageWithNativeHandle
++             : buffer_format_preference_,
        gmb_video_frame_pool_context_provider_);
  
 +  // A new pool invalidates every outstanding lease of this capturer: late
 +  // releases must not free a frame that belongs to the new generation.
-+  frame_lease_registry_ = frame_sink_manager_->GetFrameLeaseRegistry();
 +  if (frame_lease_registry_) {
 +    if (lease_session_ == 0) {
 +      lease_session_ = frame_sink_manager_->RegisterFrameLeaseSession();
@@ -625,7 +1190,108 @@ index d4103fa5ba..a3bb04caaa 100644
    TRACE_EVENT_BEGIN("gpu.capture", "FrameSinkVideoCapturerImpl::Start",
                      perfetto::Track::FromPointer(this), "pixel_format_",
                      pixel_format_, "buffer_format_preference_",
-@@ -1530,6 +1540,27 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
+@@ -519,6 +563,7 @@ void FrameSinkVideoCapturerImpl::Stop() {
+ 
+   // Cancel any captures in-flight and any captured frames pending delivery.
+   capture_weak_factory_.InvalidateWeakPtrs();
++  num_frames_in_flight_ = 0;
+   oracle_->CancelAllCaptures();
+   while (!delivery_queue_.empty()) {
+     delivery_queue_.pop();
+@@ -1089,6 +1134,14 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+   // Extreme edge-case: If somehow the source size is so tiny that the content
+   // region becomes empty, just deliver a frame filled with black.
+   if (content_rect.IsEmpty()) {
++    if (frame_lease_registry_) {
++      FrameCapture empty(capture_frame_number, oracle_frame_number,
++                         content_version_, content_rect, *region_properties,
++                         std::move(frame), capture_begin_time);
++      empty.CaptureFailed(CaptureResult::kGpuMemoryBufferReadbackFailed);
++      OnFrameReadyForDelivery(empty);
++      return;
++    }
+     media::LetterboxVideoFrame(frame.get(), gfx::Rect());
+ 
+     if (pixel_format_ == media::PIXEL_FORMAT_I420 ||
+@@ -1158,6 +1211,7 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+         BlitRequest(content_rect.origin(), LetterboxingBehavior::kLetterbox,
+                     frame_capture.frame->shared_image(), sync_token,
+                     /*populates_gpu_memory_buffer=*/true);
++    blit_request->require_external_release = !!frame_lease_registry_;
+ 
+     // We haven't captured the frame yet, but let's pretend that we did for
+     // the sake of blend information computation. We will be asking for an
+@@ -1369,10 +1423,17 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
+       CHECK_EQ(buffer_format_preference_,
+                mojom::BufferFormatPreference::kPreferGpuMemoryBuffer);
+       // GMB ARGB results are written to the existing pool texture.
+-      if (result->IsEmpty()) {
++      if (result->IsEmpty() ||
++          (frame_lease_registry_ &&
++           (!frame->HasNativeGpuMemoryBuffer() ||
++            frame->ColorSpace() != gfx::ColorSpace::CreateSRGB() ||
++            !result->external_release.queue_family ||
++            result->external_release.drm_major <= 0 ||
++            result->external_release.drm_minor < 0))) {
+         frame_capture.CaptureFailed(
+             CaptureResult::kGpuMemoryBufferReadbackFailed);
+       } else {
++        frame_capture.external_release = result->external_release;
+         UMA_HISTOGRAM_CAPTURE_DURATION(
+             "RGBA", base::TimeTicks::Now() - frame_capture.request_time);
+         frame_capture.CaptureSucceeded();
+@@ -1432,7 +1493,7 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
+       media::LetterboxVideoFrame(frame.get(), result_rect);
+     }
+ 
+-    if (ShouldMark(*frame, frame_capture.content_version)) {
++    if (!frame_lease_registry_ && ShouldMark(*frame, frame_capture.content_version)) {
+       MarkFrame(frame, frame_capture.content_version);
+     }
+   }
+@@ -1489,6 +1550,10 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   base::TimeTicks media_ticks;
+ 
++  // A captured frame is recorded with the oracle before its copy request. Every
++  // recorded capture must be completed exactly once, including failures, or the
++  // oracle refuses all later refresh proposals and the pipeline stalls.
++  bool oracle_completed = false;
+   if (frame_capture.success()) {
+     // TODO(crbug.com/394794490): When capture fails because the
+     // capture-target version has changed, expedite the capture/delivery of
+@@ -1497,16 +1562,23 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
+     // frame is desirable.)
+     if (frame_capture.frame->metadata().capture_version != capture_version()) {
+       frame_capture.CaptureFailed(CaptureResult::kSubCaptureTargetChanged);
+-    } else if (!oracle_->CompleteCapture(frame_capture.oracle_frame_number,
+-                                         frame_capture.success(),
+-                                         &media_ticks)) {
+-      // The Oracle has the final say in whether frame delivery will proceed. It
+-      // also rewrites the media timestamp in terms of the smooth flow of the
+-      // original source content.
+-      frame_capture.CaptureFailed(CaptureResult::kOracleRejectedFrame);
++    } else {
++      oracle_completed = true;
++      if (!oracle_->CompleteCapture(frame_capture.oracle_frame_number, true,
++                                    &media_ticks)) {
++        // The Oracle has the final say in whether frame delivery will proceed.
++        // It also rewrites the media timestamp in terms of the smooth flow of
++        // the original source content.
++        frame_capture.CaptureFailed(CaptureResult::kOracleRejectedFrame);
++      }
+     }
+   }
+ 
++  if (!oracle_completed) {
++    oracle_->CompleteCapture(frame_capture.oracle_frame_number, false,
++                             &media_ticks);
++  }
++
+   if (!frame_capture.success()) {
+     const media::VideoFrameMetadata& metadata = frame_capture.frame_metadata();
+     TRACE_EVENT_END("gpu.capture", CaptureTrack(metadata), "result",
+@@ -1530,6 +1602,36 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
                    "result", frame_capture.result(), "timestamp_micros",
                    frame->timestamp().InMicroseconds());
  
@@ -634,6 +1300,7 @@ index d4103fa5ba..a3bb04caaa 100644
 +  // to the pool while the consumer GPU may still read it.
 +  FrameLeaseKey lease_key;
 +  bool lease_retained = false;
++  mojom::FrameLeaseInfoPtr lease;
 +  if (frame_lease_registry_) {
 +    lease_key = FrameLeaseKey{lease_session_, lease_generation_,
 +                              next_lease_frame_++};
@@ -648,12 +1315,20 @@ index d4103fa5ba..a3bb04caaa 100644
 +      MaybeScheduleRefreshFrame();
 +      return;
 +    }
++    lease = mojom::FrameLeaseInfo::New();
++    lease->session = lease_key.session;
++    lease->generation = lease_key.generation;
++    lease->frame = lease_key.frame;
++    lease->external_queue_family = frame_capture.external_release.queue_family;
++    lease->drm_render_major = frame_capture.external_release.drm_major;
++    lease->drm_render_minor = frame_capture.external_release.drm_minor;
++    lease->quarantined_leases = frame_lease_registry_->quarantined_leases();
 +  }
 +
    // Clone a handle to the shared memory backing the populated video frame, to
    // send to the consumer.
    auto handle = frame_pool_->CloneHandleForDelivery(*frame);
-@@ -1551,15 +1582,41 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
+@@ -1551,24 +1653,62 @@ void FrameSinkVideoCapturerImpl::MaybeDeliverFrame(FrameCapture frame_capture) {
    // Create an InFlightFrameDelivery for this frame, owned by its mojo receiver.
    // It responds to the consumer's Done() notification by returning the video
    // frame to the `frame_pool_`. It responds to the optional ProvideFeedback()
@@ -672,17 +1347,29 @@ index d4103fa5ba..a3bb04caaa 100644
 +          if (!registry) {
 +            return;
 +          }
-+          registry->AcknowledgeReleased(
-+              key, FrameReleaseProof{proof && proof->gpu_complete});
-+        },
-+        std::move(registry), lease_key);
-+    abandoned_callback = base::BindOnce(
-+        [](base::WeakPtr<FrameLeaseRegistry> registry, FrameLeaseKey key) {
-+          if (registry) {
++          if (proof->unused) {
++            registry->MarkUnused(key);
++          } else {
++            registry->MarkSubmitted(key);
++          }
++          if (!registry->AcknowledgeReleased(
++                  key, FrameReleaseProof{proof->gpu_complete})) {
 +            registry->MarkQuarantined(key);
 +          }
 +        },
-+        frame_lease_registry_->GetWeakPtr(), lease_key);
++        std::move(registry), lease_key);
++    abandoned_callback = base::BindOnce(
++        [](base::WeakPtr<FrameLeaseRegistry> registry, FrameLeaseKey key,
++           mojo::PendingReceiver<mojom::FrameLeaseTeardown> receiver) {
++          if (registry) {
++            registry->MarkQuarantined(key);
++            mojo::MakeSelfOwnedReceiver(
++                std::make_unique<FrameLeaseTeardown>(std::move(registry), key),
++                std::move(receiver));
++          }
++        },
++        frame_lease_registry_->GetWeakPtr(), lease_key,
++        lease->teardown.InitWithNewPipeAndPassReceiver());
 +  }
    mojo::MakeSelfOwnedReceiver(
        std::make_unique<InFlightFrameDelivery>(
@@ -698,7 +1385,18 @@ index d4103fa5ba..a3bb04caaa 100644
        callbacks.InitWithNewPipeAndPassReceiver());
  
    num_frames_in_flight_++;
-@@ -1633,9 +1690,17 @@ bool FrameSinkVideoCapturerImpl::CanResurrectFrame(
+ 
+   TRACE_COUNTER("gpu.capture", "NumFramesInFlight", num_frames_in_flight_);
+ 
+-  // Send the frame to the consumer.
+   consumer_->OnFrameCaptured(std::move(handle), std::move(info),
+-                             frame_capture.content_rect, std::move(callbacks));
++                             frame_capture.content_rect, std::move(lease),
++                             std::move(callbacks));
+   consumer_informed_of_empty_region_ = false;
+ }
+ 
+@@ -1633,9 +1773,17 @@ bool FrameSinkVideoCapturerImpl::CanResurrectFrame(
  }
  
  void FrameSinkVideoCapturerImpl::NotifyFrameReleased(
@@ -717,10 +1415,18 @@ index d4103fa5ba..a3bb04caaa 100644
    TRACE_EVENT_END("gpu.capture", FrameInUseTrack(metadata), "frame_number",
                    metadata.capture_counter, "utilization_pct",
 diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
-index ed5aad44a5..fc3b6c2f74 100644
+index ed5aad44a5a5f0a24ca942af8199868bf204b07c..a0ed4157691a2abd33b41f79af93962f59d95bb2 100644
 --- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
 +++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
-@@ -29,6 +29,7 @@
+@@ -22,6 +22,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "base/unguessable_token.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "components/viz/common/quads/compositor_frame_metadata.h"
+ #include "components/viz/common/surfaces/frame_sink_id.h"
+ #include "components/viz/common/surfaces/video_capture_target.h"
+@@ -29,6 +30,7 @@
  #include "components/viz/service/frame_sinks/video_capture/gpu_memory_buffer_video_frame_pool.h"
  #include "components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.h"
  #include "components/viz/service/frame_sinks/video_capture/video_capture_overlay.h"
@@ -728,7 +1434,16 @@ index ed5aad44a5..fc3b6c2f74 100644
  #include "components/viz/service/frame_sinks/video_capture/video_frame_pool.h"
  #include "components/viz/service/viz_service_export.h"
  #include "media/base/video_frame.h"
-@@ -399,7 +400,12 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+@@ -344,6 +346,8 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+     // The actual frame.
+     scoped_refptr<media::VideoFrame> frame;
+ 
++    CopyOutputResult::ExternalRelease external_release;
++
+     // When the request for capture was made.
+     base::TimeTicks request_time;
+ 
+@@ -399,7 +403,12 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
  
    // Should be called when the frame that has been delivered to the consumer has
    // been released by it.
@@ -742,7 +1457,7 @@ index ed5aad44a5..fc3b6c2f74 100644
  
    // Returns pipeline utilization as a fraction of kTargetPipelineUtilization.
    // May be more than 1.0 if the current pool utilization is greater than
-@@ -493,6 +499,17 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+@@ -493,6 +502,17 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
    // frames in-flight at any one time.
    std::unique_ptr<VideoFramePool> frame_pool_;
  
@@ -760,8 +1475,24 @@ index ed5aad44a5..fc3b6c2f74 100644
    // Increased every time the source content changes or a forced refresh is
    // requested.
    int64_t content_version_ = 0;
+diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
+index f5f72c616db7d415ff2aca0af4d5da4a84cda0b4..c4181ee88910bdb9fa29768b88c525f32c0b11bd 100644
+--- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
++++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
+@@ -247,9 +247,11 @@ class MockConsumer : public mojom::FrameSinkVideoConsumer {
+       media::mojom::VideoBufferHandlePtr data,
+       media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& expected_content_rect,
++      mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) final {
+     CHECK(info);
++    EXPECT_FALSE(lease);
+ 
+     mojo::Remote callbacks_remote(std::move(callbacks));
+     scoped_refptr<media::VideoFrame> frame;
 diff --git components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_manager.h components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_manager.h
-index 62d989c226..0a486789c6 100644
+index 62d989c22692ac8eb5696f69019f1109e05776e2..0a486789c63f2a3d7f75d9a72919bf6cb63c4587 100644
 --- components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_manager.h
 +++ components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_manager.h
 @@ -5,11 +5,14 @@
@@ -797,10 +1528,10 @@ index 62d989c226..0a486789c6 100644
    virtual ~FrameSinkVideoCapturerManager() = default;
  };
 diff --git components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.cc components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.cc
-index af2500fdff..977fe5105a 100644
+index af2500fdfffcc4c42c2bc11769e10c52ece9fc0c..c1731e6e4bb168a5270049a626cdaf71bcd53497 100644
 --- components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.cc
 +++ components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.cc
-@@ -11,12 +11,22 @@ namespace viz {
+@@ -11,12 +11,23 @@ namespace viz {
  InFlightFrameDelivery::InFlightFrameDelivery(
      base::OnceClosure post_delivery_callback,
      base::OnceCallback<void(const media::VideoCaptureFeedback&)>
@@ -816,7 +1547,7 @@ index af2500fdff..977fe5105a 100644
 +      abandoned_callback_(std::move(abandoned_callback)) {}
  
  InFlightFrameDelivery::~InFlightFrameDelivery() {
--  Done();
+   Done();
 +  // A destroyed receiver without a proven release means the consumer channel
 +  // went away. The frame must stay retained (quarantined), because the
 +  // consumer may still read it from its own GPU context.
@@ -826,26 +1557,28 @@ index af2500fdff..977fe5105a 100644
  }
  
  void InFlightFrameDelivery::Done() {
-@@ -25,6 +35,17 @@ void InFlightFrameDelivery::Done() {
+@@ -25,6 +36,19 @@ void InFlightFrameDelivery::Done() {
    }
  }
  
 +void InFlightFrameDelivery::DoneWithReleaseProof(
 +    mojom::FrameReleaseProofPtr proof) {
-+  release_proven_ = true;
-+  if (!post_delivery_callback_.is_null()) {
-+    std::move(post_delivery_callback_).Run();
++  if (release_proven_ || !proof || proof->gpu_complete == proof->unused ||
++      (proof->unused && post_delivery_callback_.is_null())) {
++    return;
 +  }
++  release_proven_ = true;
 +  if (!release_proof_callback_.is_null()) {
 +    std::move(release_proof_callback_).Run(std::move(proof));
 +  }
++  Done();
 +}
 +
  void InFlightFrameDelivery::ProvideFeedback(
      const media::VideoCaptureFeedback& feedback) {
    if (!feedback_callback_.is_null()) {
 diff --git components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.h components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.h
-index 833178e023..715cce92d4 100644
+index 833178e023950ee4603c2f79d45853ec3b6e3bb6..715cce92d4f1c0f313d1281a1046d93136238c93 100644
 --- components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.h
 +++ components/viz/service/frame_sinks/video_capture/in_flight_frame_delivery.h
 @@ -20,7 +20,10 @@ class VIZ_SERVICE_EXPORT InFlightFrameDelivery final
@@ -879,11 +1612,330 @@ index 833178e023..715cce92d4 100644
  };
  
  }  // namespace viz
+diff --git components/viz/test/fake_display_client.cc components/viz/test/fake_display_client.cc
+index 60abfe7cd05a619a7838d2f894e1753b291a572d..9ab594d7314dec5557e668b175f196761ae5d19e 100644
+--- components/viz/test/fake_display_client.cc
++++ components/viz/test/fake_display_client.cc
+@@ -20,9 +20,10 @@ void FakeDisplayClient::OnDisplayReceivedCALayerParams(
+     const gfx::CALayerParams& ca_layer_params) {}
+ #endif
+ 
+-#if BUILDFLAG(IS_WIN)
+ void FakeDisplayClient::CreateLayeredWindowUpdater(
+     mojo::PendingReceiver<mojom::LayeredWindowUpdater> receiver) {}
++
++#if BUILDFLAG(IS_WIN)
+ void FakeDisplayClient::AddChildWindowToBrowser(
+     gpu::SurfaceHandle child_window) {}
+ #endif
+diff --git components/viz/test/fake_display_client.h components/viz/test/fake_display_client.h
+index 5727954d4a1c51589bc2d6fd2819384c1cc5f980..8906edf6fd6f1fe2f6ee9cb28f31f7a8b5081400 100644
+--- components/viz/test/fake_display_client.h
++++ components/viz/test/fake_display_client.h
+@@ -31,10 +31,10 @@ class FakeDisplayClient : public mojom::DisplayClient {
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+-  void CreateLayeredWindowUpdater(
+-      mojo::PendingReceiver<mojom::LayeredWindowUpdater> receiver) override;
+   void AddChildWindowToBrowser(gpu::SurfaceHandle child_window) override;
+ #endif
++  void CreateLayeredWindowUpdater(
++      mojo::PendingReceiver<mojom::LayeredWindowUpdater> receiver) override;
+ 
+ #if BUILDFLAG(IS_LINUX) && BUILDFLAG(IS_OZONE_X11)
+   void DidCompleteSwapWithNewSize(const gfx::Size& size) override;
+diff --git components/viz/test/mock_display_client.h components/viz/test/mock_display_client.h
+index 1b2701ff50897111ec5873a5f680c340ec9ed2d9..65ac19b3be3dfe8ab6d2d048e63c9c18a7178c88 100644
+--- components/viz/test/mock_display_client.h
++++ components/viz/test/mock_display_client.h
+@@ -32,9 +32,9 @@ class MockDisplayClient : public mojom::DisplayClient {
+ #if BUILDFLAG(IS_APPLE)
+   MOCK_METHOD1(OnDisplayReceivedCALayerParams, void(const gfx::CALayerParams&));
+ #endif
+-#if BUILDFLAG(IS_WIN)
+   MOCK_METHOD1(CreateLayeredWindowUpdater,
+                void(mojo::PendingReceiver<mojom::LayeredWindowUpdater>));
++#if BUILDFLAG(IS_WIN)
+   MOCK_METHOD1(AddChildWindowToBrowser, void(gpu::SurfaceHandle child_window));
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+diff --git content/browser/devtools/devtools_video_consumer.cc content/browser/devtools/devtools_video_consumer.cc
+index 3e4467a227b9c3fbe47069f77f856ed93a609ab1..0e2a40b89a5b1b249edd1580616548408545cab0 100644
+--- content/browser/devtools/devtools_video_consumer.cc
++++ content/browser/devtools/devtools_video_consumer.cc
+@@ -142,6 +142,7 @@ void DevToolsVideoConsumer::OnFrameCaptured(
+     ::media::mojom::VideoBufferHandlePtr data,
+     ::media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   CHECK(data->is_read_only_shmem_region());
+diff --git content/browser/devtools/devtools_video_consumer.h content/browser/devtools/devtools_video_consumer.h
+index 549877b42f7f6dcc3a6e2f62ea575faec94578b2..296d6b6963d250b3a8357b4609687d8d60e1ae8a 100644
+--- content/browser/devtools/devtools_video_consumer.h
++++ content/browser/devtools/devtools_video_consumer.h
+@@ -70,6 +70,7 @@ class CONTENT_EXPORT DevToolsVideoConsumer
+       ::media::mojom::VideoBufferHandlePtr data,
+       ::media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnNewCaptureVersion(
+diff --git content/browser/devtools/devtools_video_consumer_unittest.cc content/browser/devtools/devtools_video_consumer_unittest.cc
+index 83ce6ecf31f1bb38de98ff81960aa1948bb5a4e3..2754f9ab370a2189510b94cdf9d08e03f29bcebb 100644
+--- content/browser/devtools/devtools_video_consumer_unittest.cc
++++ content/browser/devtools/devtools_video_consumer_unittest.cc
+@@ -152,6 +152,7 @@ class MockFrameSinkVideoConsumerFrameCallbacks
+   }
+ 
+   MOCK_METHOD0(Done, void());
++  MOCK_METHOD1(DoneWithReleaseProof, void(viz::mojom::FrameReleaseProofPtr));
+   MOCK_METHOD1(ProvideFeedback, void(const media::VideoCaptureFeedback&));
+ 
+  private:
+@@ -211,7 +212,8 @@ class DevToolsVideoConsumerTest : public testing::Test {
+     consumer_->OnFrameCaptured(
+         media::mojom::VideoBufferHandle::NewReadOnlyShmemRegion(
+             std::move(data)),
+-        std::move(info), gfx::Rect(kResolution), std::move(callbacks_remote));
++        std::move(info), gfx::Rect(kResolution), nullptr,
++        std::move(callbacks_remote));
+   }
+ 
+   void StartCaptureWithMockCapturer() {
+diff --git content/browser/media/capture/frame_sink_video_capture_device.cc content/browser/media/capture/frame_sink_video_capture_device.cc
+index ae6a55003aefad6a3136a7a680170ec115e7a6be..e32f3e824e8d612184f8f520dea1a94290fecaa8 100644
+--- content/browser/media/capture/frame_sink_video_capture_device.cc
++++ content/browser/media/capture/frame_sink_video_capture_device.cc
+@@ -456,6 +456,7 @@ void FrameSinkVideoCaptureDevice::OnFrameCaptured(
+     media::mojom::VideoBufferHandlePtr data,
+     media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+diff --git content/browser/media/capture/frame_sink_video_capture_device.h content/browser/media/capture/frame_sink_video_capture_device.h
+index 20ff5db5ac9cb29c20e511942bbf5d9f84e36e48..b91929a6a931a53d9343a0d2102e8253367cdc9a 100644
+--- content/browser/media/capture/frame_sink_video_capture_device.h
++++ content/browser/media/capture/frame_sink_video_capture_device.h
+@@ -100,6 +100,7 @@ class CONTENT_EXPORT FrameSinkVideoCaptureDevice
+       media::mojom::VideoBufferHandlePtr data,
+       media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnNewCaptureVersion(const media::CaptureVersion& capture_version) final;
+diff --git content/browser/media/capture/frame_sink_video_capture_device_unittest.cc content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
+index 6da316fe2503d7c2580b5119f8438eb751c82d70..602459b1fa029352b55adaa481c9cabe579a485e 100644
+--- content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
++++ content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
+@@ -159,6 +159,7 @@ class MockFrameSinkVideoConsumerFrameCallbacks
+   }
+ 
+   MOCK_METHOD0(Done, void());
++  MOCK_METHOD1(DoneWithReleaseProof, void(viz::mojom::FrameReleaseProofPtr));
+   MOCK_METHOD1(ProvideFeedback, void(const media::VideoCaptureFeedback&));
+ 
+  private:
+@@ -407,7 +408,7 @@ class FrameSinkVideoCaptureDeviceTest : public testing::Test {
+                   kMinCapturePeriod * frame_number, media::VideoFrameMetadata(),
+                   kFormat, kResolution, gfx::Rect(kResolution), kNotPremapped,
+                   gfx::ColorSpace::CreateREC709(), nullptr),
+-              gfx::Rect(kResolution), std::move(callbacks_remote));
++              gfx::Rect(kResolution), nullptr, std::move(callbacks_remote));
+         },
+         base::Unretained(device_.get()), std::move(region.region), frame_number,
+         std::move(callbacks_remote)));
+diff --git content/browser/media/capture/web_contents_video_capture_device.cc content/browser/media/capture/web_contents_video_capture_device.cc
+index 1d06055ee9747dc80703ef201e106b1c726d414d..f94ebfe729dd5236529001afd87d68163f5fd847 100644
+--- content/browser/media/capture/web_contents_video_capture_device.cc
++++ content/browser/media/capture/web_contents_video_capture_device.cc
+@@ -74,6 +74,7 @@ void WebContentsVideoCaptureDevice::OnFrameCaptured(
+     media::mojom::VideoBufferHandlePtr data,
+     media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+@@ -90,7 +91,8 @@ void WebContentsVideoCaptureDevice::OnFrameCaptured(
+   }
+ 
+   FrameSinkVideoCaptureDevice::OnFrameCaptured(
+-      std::move(data), std::move(info), content_rect, std::move(callbacks));
++      std::move(data), std::move(info), content_rect, std::move(lease),
++      std::move(callbacks));
+ }
+ 
+ void WebContentsVideoCaptureDevice::OnUtilizationReport(
+diff --git content/browser/media/capture/web_contents_video_capture_device.h content/browser/media/capture/web_contents_video_capture_device.h
+index 2bf817361b7906a2805d7ffacb940633cd27275c..15a2b465838b1d5f11e8d5711ddd73ec7062e107 100644
+--- content/browser/media/capture/web_contents_video_capture_device.h
++++ content/browser/media/capture/web_contents_video_capture_device.h
+@@ -62,6 +62,7 @@ class CONTENT_EXPORT WebContentsVideoCaptureDevice
+       media::mojom::VideoBufferHandlePtr data,
+       media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) final;
+ 
+diff --git gpu/command_buffer/service/shared_image/shared_image_representation.cc gpu/command_buffer/service/shared_image/shared_image_representation.cc
+index f90d88a34a972b5cdf9d6a73a63937b09588e3ac..550ff6ed5b25155d46ca427e35884e1a475771e7 100644
+--- gpu/command_buffer/service/shared_image/shared_image_representation.cc
++++ gpu/command_buffer/service/shared_image/shared_image_representation.cc
+@@ -17,6 +17,7 @@
+ #include "gpu/config/gpu_finch_features.h"
+ #include "third_party/skia/include/core/SkColorSpace.h"
+ #include "third_party/skia/include/core/SkImage.h"
++#include "third_party/skia/include/gpu/GpuTypes.h"
+ #include "third_party/skia/include/gpu/MutableTextureState.h"
+ #include "third_party/skia/include/gpu/ganesh/GrDirectContext.h"
+ #include "third_party/skia/include/gpu/ganesh/GrYUVABackendTextures.h"
+@@ -28,6 +29,7 @@
+ 
+ #if BUILDFLAG(ENABLE_VULKAN)
+ #include "gpu/vulkan/vulkan_fence_helper.h"
++#include "third_party/skia/include/gpu/vk/VulkanMutableTextureState.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -345,6 +347,31 @@ SkiaGaneshImageRepresentation::ScopedGaneshWriteAccess::
+   }
+ }
+ 
++std::unique_ptr<skgpu::MutableTextureState>
++SkiaImageRepresentation::ScopedWriteAccess::TakeExternalRelease() {
++  return nullptr;
++}
++
++std::unique_ptr<skgpu::MutableTextureState>
++SkiaGaneshImageRepresentation::ScopedGaneshWriteAccess::TakeExternalRelease() {
++#if BUILDFLAG(ENABLE_VULKAN)
++  if (end_state_ && end_state_->isValid() &&
++      end_state_->backend() == skgpu::BackendApi::kVulkan &&
++      surfaces_.size() == 1) {
++    const auto family = skgpu::MutableTextureStates::GetVkQueueFamilyIndex(
++        end_state_.get());
++    if (family == VK_QUEUE_FAMILY_EXTERNAL ||
++        family == VK_QUEUE_FAMILY_FOREIGN_EXT) {
++      end_state_.reset();
++      return std::make_unique<skgpu::MutableTextureState>(
++          skgpu::MutableTextureStates::MakeVulkan(VK_IMAGE_LAYOUT_GENERAL,
++                                                  family));
++    }
++  }
++#endif
++  return nullptr;
++}
++
+ bool SkiaGaneshImageRepresentation::ScopedGaneshWriteAccess::
+     HasBackendSurfaceEndState() {
+   return !!end_state_;
+diff --git gpu/command_buffer/service/shared_image/shared_image_representation.h gpu/command_buffer/service/shared_image/shared_image_representation.h
+index 2676814c6a9cb5ef7d09b2aeca14a80cb61f5e03..3d59f5db1831af0456d7d594191be00400d93800 100644
+--- gpu/command_buffer/service/shared_image/shared_image_representation.h
++++ gpu/command_buffer/service/shared_image/shared_image_representation.h
+@@ -376,6 +376,8 @@ class GPU_GLES2_EXPORT SkiaImageRepresentation
+     // Return the representations's implementation.
+     bool NeedGraphiteContextSubmit();
+ 
++    virtual std::unique_ptr<skgpu::MutableTextureState> TakeExternalRelease();
++
+     // NOTE: Implemented only for Ganesh.
+     // Checks if there's a need to apply skgpu::MutableTextureState.
+     virtual bool HasBackendSurfaceEndState() = 0;
+@@ -538,6 +540,8 @@ class GPU_GLES2_EXPORT SkiaGaneshImageRepresentation
+         std::unique_ptr<skgpu::MutableTextureState> end_state);
+     ~ScopedGaneshWriteAccess() override;
+ 
++    std::unique_ptr<skgpu::MutableTextureState> TakeExternalRelease() override;
++
+     // Checks if there's a need to apply skgpu::MutableTextureState.
+     bool HasBackendSurfaceEndState() override;
+     // Applies the skgpu::MutableTextureState for Vulkan layout and external
+diff --git gpu/vulkan/vulkan_instance.cc gpu/vulkan/vulkan_instance.cc
+index c313b1333ed33a6d6b4a2922bd97619e0ce68cee..3c3c114237f2c688334f788b241b1c102838431d 100644
+--- gpu/vulkan/vulkan_instance.cc
++++ gpu/vulkan/vulkan_instance.cc
+@@ -22,7 +22,7 @@
+ #include "ui/gl/gl_angle_util_vulkan.h"
+ #include "ui/gl/gl_switches.h"
+ 
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+ #include <sys/sysmacros.h>
+ #endif
+ 
+@@ -459,7 +459,12 @@ bool VulkanInstance::CollectDeviceInfo(VkPhysicalDevice physical_device) {
+       };
+       vkGetPhysicalDeviceProperties2(device, &properties2);
+ 
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX)
++      if (has_drm_extension && drm_properties.hasRender) {
++        info.drm_device_id =
++            makedev(drm_properties.renderMajor, drm_properties.renderMinor);
++      }
++#elif BUILDFLAG(IS_CHROMEOS)
+       if (has_drm_extension &&
+           (drm_properties.hasRender || drm_properties.hasPrimary)) {
+         static_assert(sizeof(dev_t) <= sizeof(info.drm_device_id),
+diff --git remoting/host/chromeos/ash_mojom_video_consumer.cc remoting/host/chromeos/ash_mojom_video_consumer.cc
+index db5086163d3da95551cf0ca067fccbea1fa321eb..f8c973cfe94da17e046e91d3fee2f9a32729876f 100644
+--- remoting/host/chromeos/ash_mojom_video_consumer.cc
++++ remoting/host/chromeos/ash_mojom_video_consumer.cc
+@@ -186,6 +186,7 @@ void AshMojomVideoConsumer::OnFrameCaptured(
+     media::mojom::VideoBufferHandlePtr data,
+     media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+   DCHECK(data->is_read_only_shmem_region());
+diff --git remoting/host/chromeos/ash_mojom_video_consumer.h remoting/host/chromeos/ash_mojom_video_consumer.h
+index a59149fa7353e7d8cec0e85caab6e81457e2c995..95b3ac16e41dead6f916506c624ae2f983fe4c5b 100644
+--- remoting/host/chromeos/ash_mojom_video_consumer.h
++++ remoting/host/chromeos/ash_mojom_video_consumer.h
+@@ -61,6 +61,7 @@ class AshMojomVideoConsumer : public viz::mojom::FrameSinkVideoConsumer {
+       media::mojom::VideoBufferHandlePtr data,
+       media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnStopped() override;
+diff --git remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
+index abe0cfb065a7e313b0ca3babd744fce75074ef45..b4da1249be2fc5bd21aa8508349343590a50b454 100644
+--- remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
++++ remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
+@@ -158,6 +158,7 @@ class FakeFrameDeliveryCallback final
+   ~FakeFrameDeliveryCallback() override = default;
+ 
+   void Done() override { frame_.reset(); }
++  void DoneWithReleaseProof(viz::mojom::FrameReleaseProofPtr) override { Done(); }
+   void ProvideFeedback(const VideoCaptureFeedback& feedback) override {}
+ 
+   mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+@@ -253,7 +254,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+     auto done_callback = std::make_unique<FakeFrameDeliveryCallback>(frame);
+     Rect content_rect{params.size().width(), params.size().height()};
+ 
+-    remote_->OnFrameCaptured(std::move(handle), std::move(info), content_rect,
++    remote_->OnFrameCaptured(std::move(handle), std::move(info), content_rect, nullptr,
+                              done_callback->BindNewPipeAndPassRemote());
+ 
+     done_callbacks_.push_back(std::move(done_callback));
 diff --git services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
-index 0e03fad4fa..fa229c5abe 100644
+index 0e03fad4fa530411ed1ba910d8fb9eebf4caebcd..c9a603e55ede6a6ed12409a9e1d37eebf8729def 100644
 --- services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
 +++ services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
-@@ -14,14 +14,29 @@ import "services/viz/public/mojom/compositing/subtree_capture_id.mojom";
+@@ -14,14 +14,45 @@ import "services/viz/public/mojom/compositing/subtree_capture_id.mojom";
  import "skia/public/mojom/bitmap.mojom";
  import "ui/gfx/geometry/mojom/geometry.mojom";
  
@@ -894,6 +1946,22 @@ index 0e03fad4fa..fa229c5abe 100644
 +  // True only when the consumer verified that all GPU work sampling the frame
 +  // completed. Never set it from a timeout or from a disconnected channel.
 +  bool gpu_complete;
++  bool unused;
++};
++
++interface FrameLeaseTeardown {
++  ConfirmContextDestroyed();
++};
++
++struct FrameLeaseInfo {
++  uint64 session;
++  uint64 generation;
++  uint64 frame;
++  uint32 external_queue_family;
++  int64 drm_render_major;
++  int64 drm_render_minor;
++  uint32 quarantined_leases;
++  pending_remote<FrameLeaseTeardown> teardown;
 +};
 +
  // Provided with each call to FrameSinkVideoConsumer::OnFrameCaptured() so that
@@ -914,3 +1982,33 @@ index 0e03fad4fa..fa229c5abe 100644
    // |feedback| contains consumer feedback like resource utilization,
    // maximum requested frame-rate and resolution.
    ProvideFeedback(media.mojom.VideoCaptureFeedback feedback);
+@@ -56,6 +87,7 @@ interface FrameSinkVideoConsumer {
+   OnFrameCaptured(media.mojom.VideoBufferHandle data,
+                   media.mojom.VideoFrameInfo info,
+                   gfx.mojom.Rect content_rect,
++                  FrameLeaseInfo? lease,
+                   pending_remote<FrameSinkVideoConsumerFrameCallbacks>
+                       callbacks);
+ 
+@@ -98,7 +130,8 @@ enum BufferFormatPreference {
+   // mappable, allowing for more efficient GPU usage. This option is useful
+   // when the consumer does not need CPU access to the frame but requires
+   // interop with other GPU pipelines or platforms.
+-  kPreferSharedImageWithNativeHandle
++  kPreferSharedImageWithNativeHandle,
++  kLeasedGpuMemoryBuffer
+ };
+ 
+ // Interface to an implementation that captures the frames of a
+diff --git ui/ozone/platform/x11/vulkan_implementation_x11.cc ui/ozone/platform/x11/vulkan_implementation_x11.cc
+index 55a30144ba249a6a0a7eadc58063afa3f931c61d..dfdb8d5ca2ed57f098d3811afa8b98e82c554ba6 100644
+--- ui/ozone/platform/x11/vulkan_implementation_x11.cc
++++ ui/ozone/platform/x11/vulkan_implementation_x11.cc
+@@ -108,6 +108,7 @@ VulkanImplementationX11::GetOptionalDeviceExtensions() {
+       VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+       VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+       VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME,
++      VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
+       VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+       VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+   };

@@ -1,0 +1,344 @@
+diff --git include/internal/cef_types_linux.h include/internal/cef_types_linux.h
+index 16b5c2f585ab85b02384505ca7b213e4508fd2be..d1566801a7e72ef4fb69efc3fec23e65c2e16849 100644
+--- include/internal/cef_types_linux.h
++++ include/internal/cef_types_linux.h
+@@ -37,6 +37,7 @@
+ 
+ #if defined(OS_LINUX)
+ 
++#include "include/cef_api_hash.h"
+ #include "include/internal/cef_export.h"
+ #include "include/internal/cef_string.h"
+ #include "include/internal/cef_types_color.h"
+@@ -173,6 +174,14 @@ typedef struct _cef_accelerated_paint_native_pixmap_plane_info_t {
+ 
+ #define kAcceleratedPaintMaxPlanes 4
+ 
++#if CEF_API_ADDED(CEF_EXPERIMENTAL)
++typedef enum {
++  CEF_LEASE_ABANDONED = 0,
++  CEF_LEASE_GPU_COMPLETE = 1,
++  CEF_LEASE_UNUSED = 2,
++} cef_lease_disposition_t;
++#endif
++
+ ///
+ /// Structure containing shared texture information for the OnAcceleratedPaint
+ /// callback. Resources will be released to the underlying pool for reuse when
+@@ -209,6 +218,20 @@ typedef struct _cef_accelerated_paint_info_t {
+   /// The extra common info.
+   ///
+   cef_accelerated_paint_info_common_t extra;
++#if CEF_API_ADDED(CEF_EXPERIMENTAL)
++  uint64_t lease_token;
++  int readiness_fence_fd;
++  uint32_t external_queue_family;
++  int64_t drm_render_major;
++  int64_t drm_render_minor;
++  uint64_t lease_session;
++  uint64_t lease_generation;
++  uint64_t lease_frame;
++  uint32_t quarantined_leases;
++  void (CEF_CALLBACK* release_lease)(uint64_t lease_token,
++                                     cef_lease_disposition_t disposition);
++  void (CEF_CALLBACK* confirm_lease_teardown)(uint64_t lease_token);
++#endif
+ } cef_accelerated_paint_info_t;
+ 
+ #ifdef __cplusplus
+diff --git libcef/browser/osr/video_consumer_osr.cc libcef/browser/osr/video_consumer_osr.cc
+index 437bb2c8cdd700dda96141a1f20bf6421b28e88d..d2471d3a8ed1b385b82b3d1fe84b2ead6a450fdc 100644
+--- libcef/browser/osr/video_consumer_osr.cc
++++ libcef/browser/osr/video_consumer_osr.cc
+@@ -10,19 +10,143 @@
+ #include "media/capture/mojom/video_capture_types.mojom.h"
+ #include "ui/gfx/skbitmap_operations.h"
+ 
++#if BUILDFLAG(IS_LINUX)
++#include <linux/sync_file.h>
++#include <sys/ioctl.h>
++
++#include <map>
++
++#include "base/command_line.h"
++#include "base/files/scoped_file.h"
++#include "base/no_destructor.h"
++#include "base/posix/eintr_wrapper.h"
++#include "cef/libcef/browser/thread_util.h"
++#include "cef/libcef/common/api_version_util.h"
++#include "ui/gfx/linux/dmabuf_uapi.h"
++#endif
++
+ namespace {
+ 
+-// Helper to always call Done() at the end of OnFrameCaptured().
++#if BUILDFLAG(IS_LINUX)
++using FrameRemote = mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>;
++
++struct PendingLease {
++  raw_ptr<CefVideoConsumerOSR> owner;
++  FrameRemote remote;
++  mojo::Remote<viz::mojom::FrameLeaseTeardown> teardown;
++};
++
++auto& PendingLeases() {
++  CHECK(CEF_CURRENTLY_ON_UIT());
++  static base::NoDestructor<std::map<uint64_t, PendingLease>> leases;
++  return *leases;
++}
++
++void CEF_CALLBACK ReleaseLease(uint64_t token,
++                               cef_lease_disposition_t disposition) {
++  auto& leases = PendingLeases();
++  auto it = leases.find(token);
++  if (it == leases.end() || !it->second.remote.is_bound()) {
++    return;
++  }
++  if (disposition != CEF_LEASE_GPU_COMPLETE && disposition != CEF_LEASE_UNUSED) {
++    it->second.remote.reset();
++    return;
++  }
++  auto proof = viz::mojom::FrameReleaseProof::New();
++  proof->gpu_complete = disposition == CEF_LEASE_GPU_COMPLETE;
++  proof->unused = disposition == CEF_LEASE_UNUSED;
++  it->second.remote->DoneWithReleaseProof(std::move(proof));
++  leases.erase(it);
++}
++
++void CEF_CALLBACK ConfirmLeaseTeardown(uint64_t token) {
++  auto& leases = PendingLeases();
++  auto it = leases.find(token);
++  if (it == leases.end() || it->second.remote.is_bound()) {
++    return;
++  }
++  it->second.teardown->ConfirmContextDestroyed();
++  leases.erase(it);
++}
++
++uint64_t RetainLease(
++    CefVideoConsumerOSR* owner,
++    FrameRemote remote,
++    mojo::PendingRemote<viz::mojom::FrameLeaseTeardown> pending_teardown) {
++  static uint64_t next_token = 1;
++  CHECK_NE(next_token, 0u);
++  const uint64_t token = next_token++;
++  mojo::Remote<viz::mojom::FrameLeaseTeardown> teardown(
++      std::move(pending_teardown));
++  teardown.set_disconnect_handler(base::BindOnce(
++      [](uint64_t id) { PendingLeases().erase(id); }, token));
++  PendingLeases().emplace(
++      token, PendingLease{owner, std::move(remote), std::move(teardown)});
++  return token;
++}
++
++base::ScopedFD ExportReadinessFence(const gfx::NativePixmapHandle& pixmap) {
++  base::ScopedFD fence;
++  for (const auto& plane : pixmap.planes) {
++    dma_buf_export_sync_file request = {};
++    request.flags = DMA_BUF_SYNC_READ;
++    request.fd = -1;
++    if (HANDLE_EINTR(ioctl(plane.fd.get(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
++                          &request)) < 0) {
++      return base::ScopedFD();
++    }
++    base::ScopedFD next(request.fd);
++    if (!next.is_valid()) {
++      return base::ScopedFD();
++    }
++    if (!fence.is_valid()) {
++      fence = std::move(next);
++      continue;
++    }
++    sync_merge_data merge = {.name = "CEF"};
++    merge.fd2 = next.get();
++    merge.fence = -1;
++    if (HANDLE_EINTR(ioctl(fence.get(), SYNC_IOC_MERGE, &merge)) < 0) {
++      return base::ScopedFD();
++    }
++    base::ScopedFD merged(merge.fence);
++    if (!merged.is_valid()) {
++      return base::ScopedFD();
++    }
++    fence = std::move(merged);
++  }
++  return fence;
++}
++#endif
++
+ class ScopedVideoFrameDone {
+  public:
+   explicit ScopedVideoFrameDone(
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+-          callbacks)
+-      : callbacks_(std::move(callbacks)) {}
+-  ~ScopedVideoFrameDone() { callbacks_->Done(); }
++          callbacks,
++      bool leased)
++      : callbacks_(std::move(callbacks)), leased_(leased) {}
++  ~ScopedVideoFrameDone() {
++    if (!callbacks_.is_bound()) {
++      return;
++    }
++    if (leased_) {
++      auto proof = viz::mojom::FrameReleaseProof::New();
++      proof->unused = true;
++      callbacks_->DoneWithReleaseProof(std::move(proof));
++    } else {
++      callbacks_->Done();
++    }
++  }
++
++  mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks> Take() {
++    return std::move(callbacks_);
++  }
+ 
+  private:
+   mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks> callbacks_;
++  const bool leased_;
+ };
+ 
+ }  // namespace
+@@ -44,16 +168,30 @@ CefVideoConsumerOSR::CefVideoConsumerOSR(CefRenderWidgetHostViewOSR* view,
+   SetActive(true);
+ }
+ 
+-CefVideoConsumerOSR::~CefVideoConsumerOSR() = default;
++CefVideoConsumerOSR::~CefVideoConsumerOSR() {
++#if BUILDFLAG(IS_LINUX)
++  if (leased_capture_) {
++    std::erase_if(PendingLeases(), [this](const auto& entry) {
++      return entry.second.owner == this;
++    });
++  }
++#endif
++}
+ 
+ void CefVideoConsumerOSR::SetActive(bool active) {
+   if (active) {
+-    video_capturer_->Start(
+-        this, use_shared_texture_
+-                  ? viz::mojom::BufferFormatPreference::kPreferGpuMemoryBuffer
+-                  : viz::mojom::BufferFormatPreference::kDefault);
++    using Preference = viz::mojom::BufferFormatPreference;
++#if BUILDFLAG(IS_LINUX)
++    leased_capture_ = use_shared_texture_ && CEF_API_IS_ADDED(CEF_EXPERIMENTAL) &&
++                      base::CommandLine::ForCurrentProcess()->HasSwitch(
++                          "ioncore-osr-leases");
++#endif
++    auto preference = use_shared_texture_ ? Preference::kPreferGpuMemoryBuffer
++                                          : Preference::kDefault;
++    video_capturer_->Start(this, leased_capture_ ? Preference::kLeasedGpuMemoryBuffer
++                                                 : preference);
+   } else {
+-    video_capturer_->Stop();
++    video_capturer_->StopAndResetConsumer();
+   }
+ }
+ 
+@@ -90,9 +228,13 @@ void CefVideoConsumerOSR::OnFrameCaptured(
+     media::mojom::VideoBufferHandlePtr data,
+     media::mojom::VideoFrameInfoPtr info,
+     const gfx::Rect& content_rect,
++    viz::mojom::FrameLeaseInfoPtr lease,
+     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+         callbacks) {
+-  ScopedVideoFrameDone scoped_done(std::move(callbacks));
++  ScopedVideoFrameDone scoped_done(std::move(callbacks), !!lease);
++  if (leased_capture_ != !!lease || (lease && !view_->IsShowing())) {
++    return;
++  }
+ 
+   media::VideoFrameMetadata metadata = info->metadata;
+   gfx::Rect damage_rect;
+@@ -184,13 +326,39 @@ void CefVideoConsumerOSR::OnFrameCaptured(
+     view_->OnAcceleratedPaint(damage_rect, info->coded_size, paint_info);
+ #elif BUILDFLAG(IS_LINUX)
+     auto& gmb_handle = data->get_gpu_memory_buffer_handle();
++    if (gmb_handle.type != gfx::NATIVE_PIXMAP) {
++      return;
++    }
+     auto& native_pixmap = gmb_handle.native_pixmap_handle();
+-    CHECK(native_pixmap.planes.size() <= kAcceleratedPaintMaxPlanes);
++    if (native_pixmap.planes.empty() ||
++        native_pixmap.planes.size() > kAcceleratedPaintMaxPlanes) {
++      return;
++    }
+ 
+     cef_accelerated_paint_info_t paint_info = {
+         sizeof(cef_accelerated_paint_info_t)};
+     paint_info.extra = extra;
+     paint_info.plane_count = native_pixmap.planes.size();
++    base::ScopedFD readiness_fence;
++    if (lease) {
++      readiness_fence = ExportReadinessFence(native_pixmap);
++      if (!readiness_fence.is_valid()) {
++        PLOG(ERROR) << "CEF OSR readiness export failed";
++        return;
++      }
++      paint_info.external_queue_family = lease->external_queue_family;
++      paint_info.drm_render_major = lease->drm_render_major;
++      paint_info.drm_render_minor = lease->drm_render_minor;
++      paint_info.lease_session = lease->session;
++      paint_info.lease_generation = lease->generation;
++      paint_info.lease_frame = lease->frame;
++      paint_info.quarantined_leases = lease->quarantined_leases;
++      paint_info.lease_token = RetainLease(this, scoped_done.Take(),
++                                           std::move(lease->teardown));
++      paint_info.release_lease = &ReleaseLease;
++      paint_info.confirm_lease_teardown = &ConfirmLeaseTeardown;
++    }
++    paint_info.readiness_fence_fd = readiness_fence.get();
+     paint_info.modifier = native_pixmap.modifier;
+     paint_info.format = pixel_format;
+ 
+diff --git libcef/browser/osr/video_consumer_osr.h libcef/browser/osr/video_consumer_osr.h
+index c5aad5c6e9d37a985cd2b33c1facb20de7a599ee..6f91a9299975a3665875eacc78010f3e9aa35e82 100644
+--- libcef/browser/osr/video_consumer_osr.h
++++ libcef/browser/osr/video_consumer_osr.h
+@@ -31,6 +31,7 @@ class CefVideoConsumerOSR : public viz::mojom::FrameSinkVideoConsumer {
+       media::mojom::VideoBufferHandlePtr data,
+       media::mojom::VideoFrameInfoPtr info,
+       const gfx::Rect& content_rect,
++      viz::mojom::FrameLeaseInfoPtr lease,
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnFrameWithEmptyRegionCapture() override {}
+@@ -40,6 +41,7 @@ class CefVideoConsumerOSR : public viz::mojom::FrameSinkVideoConsumer {
+       const media::CaptureVersion& capture_version) override {}
+ 
+   const bool use_shared_texture_;
++  bool leased_capture_ = false;
+ 
+   const raw_ptr<CefRenderWidgetHostViewOSR> view_;
+   std::unique_ptr<viz::ClientFrameSinkVideoCapturer> video_capturer_;
+diff --git patch/patch.cfg patch/patch.cfg
+index 3f3338d52ed4694991abbde88d32c694bb3628e6..61f2aab9e0f482b58af8ee8a0a837cf726e273cd 100644
+--- patch/patch.cfg
++++ patch/patch.cfg
+@@ -792,5 +792,26 @@ patches = [
+   {
+     # win: Fix nullptr crash in AXPlatformNodeWin::accLocation().
+     'name': 'win_ax_platform_node'
++  },
++  {
++    # Retain accelerated capture frames until the consumer proves release.
++    #
++    # Adds a producer-side frame lease registry to FrameSinkManagerImpl that
++    # outlives individual FrameSinkVideoCapturerImpl instances, keeps the
++    # original media::VideoFrame retained across consumer callback return and
++    # Mojo disconnect, and reclaims it only after a verified release proof or a
++    # confirmed consumer-context teardown. Shares one bounded quota and byte
++    # budget across capturers, sessions and generations, and adds
++    # FrameSinkVideoConsumerFrameCallbacks::DoneWithReleaseProof.
++    #
++    # Native coverage: components/viz/service/frame_sinks/video_capture/
++    # frame_lease_registry_unittest.cc.
++    # Extended OSR zero-copy interop remains disabled until native lifetime and
++    # disconnect tests, hardware GPU validation and a memory soak pass.
++    'name': 'osr_producer_lease'
++  },
++  {
++    'name': 'angle_osr_device_layers',
++    'path': 'third_party/angle'
+   }
+ ]

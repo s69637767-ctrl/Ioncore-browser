@@ -4,6 +4,12 @@
 //! UI callers only use `try_send`; they must never join the worker on the UI
 //! thread. CEF import remains unavailable until producer frame leases exist.
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(test, feature = "cef-osr-probe")
+))]
+mod cef;
 pub mod compositor;
 pub mod gpu;
 pub mod lease;

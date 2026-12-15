@@ -131,7 +131,7 @@ fn pixel_fixture(owner: ExternalOwner) -> Result<(), Box<dyn std::error::Error>>
     })
 }
 
-struct Producer {
+pub(crate) struct Producer {
     resources: Option<Resources>,
     submitted: bool,
 }
@@ -231,7 +231,10 @@ fn assert_distinct_devices(producer: &Gpu, consumer: &Gpu) -> Result<(), RenderE
     Ok(())
 }
 
-fn producer(gpu: &Gpu, owner: ExternalOwner) -> Result<(Producer, DmaBufDescriptor), RenderError> {
+pub(crate) fn producer(
+    gpu: &Gpu,
+    owner: ExternalOwner,
+) -> Result<(Producer, DmaBufDescriptor), RenderError> {
     // SAFETY: scoped guard on a live adapter/device, sole submission thread.
     let hal = unsafe { gpu.device.as_hal::<wgpu_hal::api::Vulkan>() }
         .ok_or_else(|| native("Vulkan required"))?;

@@ -3,9 +3,9 @@
 Нативный браузер для Windows 11 и Linux Wayland/X11: Rust, CEF OSR,
 wgpu (Vulkan / DirectX 12), tokio, rayon и изолированный mistral.rs.
 
-Проект находится на этапе реализации. Текущий бинарник открывает нативное
-окно с wgpu surface; Chromium ещё не подключён. Наличие интерфейса или policy-типа
-само по себе не означает, что соответствующая системная изоляция уже действует.
+Бинарник открывает профиль с Hickory DoH и SQLite, затем нативное окно с wgpu.
+Интеграция с Chromium проверяется в отдельных стендах CEF для Linux/X11.
+В основном окне пока нет навигации по сайтам.
 
 ## Проверка
 
@@ -22,9 +22,24 @@ CEF SDK, модели и личные данные в репозиторий н�
 Порядок реализации и критерии приёмки: [docs/architecture.md](docs/architecture.md).
 Фактическая готовность подсистем: [docs/status.md](docs/status.md).
 
-Независимые модули этапа 3: [DoH и сетевая policy](docs/network.md),
-[SQLite WAL, FTS5 и vector/RRF search](docs/storage.md). Они пока не подключены
-к Chromium; системные ограничения сети не устанавливаются автоматически.
+## Профиль и сеть
+
+`--profile DIR` выбирает каталог для [истории и закладок](docs/storage.md).
+`--private` полностью отключает доступ к SQLite, даже если профиль уже существует.
+`--profile-check` проверяет профиль без окна и выводит только признаки наличия
+истории, закладок и векторов. В обычном режиме он создаёт БД, если её ещё нет.
+
+```sh
+cargo run -p ioncore --locked -- --profile-check --profile ./profiles/demo
+cargo run -p ioncore --locked -- --profile-check --profile ./profiles/demo --private
+cargo test -p ioncore --locked --test profile
+cargo test -p ioncore-net --locked --features cef-doh
+```
+
+[Проверка DoH в CEF](docs/network.md) требует [патча Chromium](native/patches/strict_doh.patch).
+Системные правила сети автоматически не устанавливаются.
+
+## Графика
 
 Реализован отдельный графический worker wgpu с GPU-композитором и политикой
 восстановления поверхности/устройства. Проверка инициализации реального GPU:

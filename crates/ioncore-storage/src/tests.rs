@@ -185,18 +185,35 @@ async fn concurrent_first_open_serializes_schema_migration()
 #[test]
 fn queue_is_bounded_and_closed_worker_is_reported() {
     let (sender, receiver) = mpsc::sync_channel(1);
+    let (_, stopped) = oneshot::channel();
     let storage = Storage {
-        sender,
+        worker: Arc::new(Worker { sender, stopped }),
         dimensions: 2,
     };
-    assert!(storage.sender.try_send(Box::new(|_| {})).is_ok());
+    let sender = &storage.worker.sender;
+    assert!(sender.try_send(Box::new(|_| {})).is_ok());
     assert!(matches!(
-        storage.sender.try_send(Box::new(|_| {})),
+        sender.try_send(Box::new(|_| {})),
         Err(mpsc::TrySendError::Full(_))
     ));
     drop(receiver);
     assert!(matches!(
-        storage.sender.try_send(Box::new(|_| {})),
+        sender.try_send(Box::new(|_| {})),
         Err(mpsc::TrySendError::Disconnected(_))
     ));
+}
+
+#[tokio::test]
+async fn close_requires_the_last_handle_and_releases_sqlite()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Storage::open(dir.path().join("browser.db"), 2).await?;
+    assert!(matches!(db.clone().close().await, Err(StorageError::Busy)));
+    db.record_visit(page("https://a.test", "saved"), 1, None)
+        .await?;
+    assert!(dir.path().join("browser.db-wal").is_file());
+    db.close().await?;
+    assert!(!dir.path().join("browser.db-wal").try_exists()?);
+    assert!(!dir.path().join("browser.db-shm").try_exists()?);
+    Ok(())
 }

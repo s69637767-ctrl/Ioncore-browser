@@ -6,33 +6,35 @@
 | --- | --- | --- |
 | 1. Репозиторий | Workspace Rust 2024, lint policy, gitignore, CI Linux/Windows | Опубликован коммит f2d8c15; CI Linux и Windows прошёл |
 | 2. Графика | winit + wgpu, CEF OSR, FrameLease, DMA-BUF/Vulkan и DXGI/DX12 consumer | Этап закрыт для стенда Linux/X11 на GTX 1650. Windows GPU и подключение CEF к основному окну остаются отдельными задачами |
-| 3. Сеть / SQLite | Независимые ioncore-net и ioncore-storage: DoH, socket policy, WAL/FTS5/vec0/RRF | Реализованы модули; Chromium/OS enforcement и browser integration ещё не подключены |
+| 3. Сеть / SQLite | Hickory DoH в CEF ResolveHost, профиль SQLite WAL/FTS5/vec0, приватный режим | Закрыт для профиля приложения и стенда Linux/X11. Системные правила сети не установлены |
 | 4. IPC / вкладки | Критерии изоляции описаны | Реализация не начата |
 | 5. AI / RAG | Критерии памяти и kill-switch описаны | Реализация не начата |
 | 6. UI / аудио | Критерии viewport и разрешений описаны | Реализация не начата |
 
-Бинарник создаёт нативное окно и swapchain, но не запускает Chromium. Безопасность
-сетевого стека, sandbox, изоляция моделей и zero-copy им не обеспечиваются.
-Следующий этап подключает сетевой слой и хранилище к приложению. Этапы 4–6 не начаты.
+Бинарник создаёт профиль, нативное окно и swapchain. Chromium пока запускается
+только в отдельных стендах. Этапы 4–6 не начаты.
 Сеть описана в [network.md](network.md), БД — в [storage.md](storage.md).
 Для [протокола FrameLease](cef-frame-lease.md) требуется сборка CEF с патчами
 Ioncore. Аппаратная проверка выполняется в [отдельном хосте](../native/cef_probe/README.md).
 
-## Независимые модули этапа 3
+## Приёмка этапа 3 на Linux/X11
 
-`ioncore-net`: Hickory DoH-only с bootstrap IP/TLS name, без system resolver
-и plaintext fallback; Rust socket policy блокирует TCP/UDP 53 и стандартные
-STUN/TURN ports. `config/network/` содержит deployment templates для Linux/
-Windows и требуемую WebRTC deny policy, но не активное OS/Chromium enforcement.
-Live DoH smoke на Linux прошёл. Полный запрет TURN TCP/TLS на произвольном порту
-ещё требует доверенного Chromium hook и packet capture.
+`native/cef_doh_probe/run.sh` проверил `CefRequestContext::ResolveHost`
+с патчем `strict_doh.patch`. При отказе обработчика запрос `example.com`
+вернул `ERR_NAME_NOT_RESOLVED` (−105) и пустой список. В режиме `--live`
+Hickory получил четыре адреса. В обоих запусках `printer.local` был отклонён
+до вызова обработчика. В дочернем процессе подтверждены отдельное пространство
+PID, `Seccomp=2` и `NoNewPrivs=1`. Ошибок `dlsym` в логах нет.
+Прямое и обратное применение патча проверено на закреплённой ревизии Chromium.
+Установка системных правил из `config/network/`, проверка WebRTC и захват
+пакетов всех процессов остаются за пределами этой проверки.
 
-`ioncore-storage`: отдельный bounded worker, bundled SQLite WAL/NORMAL,
-history/bookmarks, транзакционные FTS5/vec0 indexes и RRF. Проверены rollback,
-reopen, integrity, каскадное удаление и восстановление WAL после process exit
-без close/checkpoint. Пройдены девять тестов новых модулей (3 net, 5 storage
-unit, 1 subprocess recovery), а также workspace check/fmt/Clippy/tests на Linux.
-Browser integration, disk quota/privacy и проверки Windows ещё не завершены.
+`ioncore::Profile` открывает Hickory и SQLite WAL до запуска окна. Проверены
+закладки, история, FTS5, поиск по векторам `vec0` и сохранность данных после
+перезапуска процесса. В режиме `--private` профиль не открывает SQLite. На
+пустом пути и поверх заполненного профиля `inotify` не зарегистрировал обращений
+к файлам. `--surface-smoke --x11` прошёл в обоих режимах. Отдельный тест
+проверил восстановление WAL после завершения процесса без `close` и checkpoint.
 
 ## Реализованная часть этапа 2
 
@@ -142,7 +144,7 @@ x86_64-pc-windows-msvc. Аппаратный запуск на Windows, CEF по
 ## Приёмка CEF OSR на Linux x86-64, 15 декабря 2026 года
 
 Проверены `libcef`, `libcef_dll_wrapper` и ANGLE из одной сборки. В
-`native/patches/` находятся три патча. `cef_osr_lease_api.patch` применяется
+`native/patches/` находятся три графических патча. `cef_osr_lease_api.patch` применяется
 к `chromium/src/cef` и регистрирует `osr_producer_lease.patch` для Chromium
 и `angle_osr_device_layers.patch` для `third_party/angle`. Оба файла кладутся
 в `cef/patch/patches/` перед запуском CEF patcher. Для каждого патча проверены

@@ -1,0 +1,312 @@
+diff --git net/dns/BUILD.gn net/dns/BUILD.gn
+index 5ed1605df7339b504838dfd949772b47ed72a89f..4c46d79912e30c6a67eff6da9a6cba059a5d09c6 100644
+--- net/dns/BUILD.gn
++++ net/dns/BUILD.gn
+@@ -93,6 +93,7 @@ source_set("dns") {
+     "https_record_rdata.cc",
+     "httpssvc_metrics.cc",
+     "httpssvc_metrics.h",
++    "ioncore_doh.h",
+     "loopback_only.cc",
+     "loopback_only.h",
+     "mapped_host_resolver.cc",
+diff --git net/dns/dns_transaction.cc net/dns/dns_transaction.cc
+index 9bb113568a2278f859f84f277c3194c91072595c..356ea84c5fc01a9484c96a32da31144c3fe05d70 100644
+--- net/dns/dns_transaction.cc
++++ net/dns/dns_transaction.cc
+@@ -63,6 +63,7 @@
+ #include "net/dns/dns_util.h"
+ #include "net/dns/host_cache.h"
+ #include "net/dns/host_resolver_internal_result.h"
++#include "net/dns/ioncore_doh.h"
+ #include "net/dns/public/dns_over_https_config.h"
+ #include "net/dns/public/dns_over_https_server_config.h"
+ #include "net/dns/public/dns_protocol.h"
+@@ -1237,7 +1238,8 @@ class DnsTransactionImpl final : public DnsTransaction {
+     net_log_.BeginEvent(NetLogEventType::DNS_TRANSACTION,
+                         [&] { return NetLogStartParams(hostname_, qtype_); });
+     time_from_start_ = std::make_unique<base::ElapsedTimer>();
+-    AttemptResult result(PrepareSearch(), nullptr);
++    AttemptResult result(IoncoreDoh() ? ERR_BLOCKED_BY_CLIENT : PrepareSearch(),
++                         nullptr);
+     if (result.rv == OK) {
+       qnames_initial_size_ = qnames_.size();
+       result = ProcessAttemptResult(StartQuery());
+diff --git net/dns/host_resolver_manager.cc net/dns/host_resolver_manager.cc
+index 1bd1929b6960b992f911d6895c6e7651eb4a603b..5ab2cb396a98c4c0df3d4b88a81e80b347c46c8e 100644
+--- net/dns/host_resolver_manager.cc
++++ net/dns/host_resolver_manager.cc
+@@ -97,6 +97,7 @@
+ #include "net/dns/host_resolver_proc.h"
+ #include "net/dns/host_resolver_system_task.h"
+ #include "net/dns/httpssvc_metrics.h"
++#include "net/dns/ioncore_doh.h"
+ #include "net/dns/loopback_only.h"
+ #include "net/dns/mdns_client.h"
+ #include "net/dns/public/dns_protocol.h"
+@@ -861,7 +862,8 @@ HostCache::Entry HostResolverManager::ResolveLocally(
+
+   if (ip_address.IsValid()) {
+     // Use NAT64Task for IPv4 literal when the network is IPv6 only.
+-    if (HostResolver::MayUseNAT64ForIPv4Literal(job_key.flags, source,
++    if (!IoncoreDoh() &&
++        HostResolver::MayUseNAT64ForIPv4Literal(job_key.flags, source,
+                                                 ip_address) &&
+         only_ipv6_reachable) {
+       out_tasks->push_front(TaskType::NAT64);
+@@ -880,6 +882,12 @@ HostCache::Entry HostResolverManager::ResolveLocally(
+   if (resolved)
+     return resolved.value();
+
++  if (IoncoreDoh() && out_tasks->empty() &&
++      source != HostResolverSource::LOCAL_ONLY) {
++    return HostCache::Entry(ERR_NAME_NOT_RESOLVED,
++                            HostCache::Entry::SOURCE_UNKNOWN);
++  }
++
+   // Do initial cache lookups.
+   while (!out_tasks->empty() && IsLocalTask(out_tasks->front())) {
+     TaskType task = out_tasks->front();
+@@ -1107,7 +1115,7 @@ HostResolverManager::ServeFromHosts(std::string_view hostname,
+   DCHECK(!query_types.Has(DnsQueryType::UNSPECIFIED));
+   // Don't attempt a HOSTS lookup if there is no DnsConfig or the HOSTS lookup
+   // is going to be done next as part of a system lookup.
+-  if (!dns_client_ || !HasAddressType(query_types) ||
++  if (IoncoreDoh() || !dns_client_ || !HasAddressType(query_types) ||
+       (!tasks.empty() && tasks.front() == TaskType::SYSTEM)) {
+     return {};
+   }
+@@ -1356,6 +1364,17 @@ void HostResolverManager::CreateTaskSequence(
+     std::deque<TaskType>* out_tasks) {
+   DCHECK(out_tasks->empty());
+
++  if (IoncoreDoh()) {
++    if ((job_key.source == HostResolverSource::ANY ||
++         job_key.source == HostResolverSource::DNS) &&
++        HasAddressType(job_key.query_types) &&
++        !(job_key.flags & HOST_RESOLVER_CANONNAME) &&
++        !ResemblesMulticastDNSName(job_key.host.GetHostname())) {
++      out_tasks->push_back(TaskType::SECURE_DNS);
++    }
++    return;
++  }
++
+   // A cache lookup should generally be performed first. For jobs involving a
+   // DnsTask, this task may be replaced.
+   bool allow_cache =
+@@ -1763,6 +1782,9 @@ void HostResolverManager::OnFallbackResolve(int dns_task_error) {
+ }
+
+ int HostResolverManager::GetOrCreateMdnsClient(MDnsClient** out_client) {
++  if (IoncoreDoh()) {
++    return ERR_BLOCKED_BY_CLIENT;
++  }
+ #if BUILDFLAG(ENABLE_MDNS)
+   if (!mdns_client_) {
+     if (!mdns_socket_factory_)
+@@ -1830,7 +1852,8 @@ std::unique_ptr<DnsProbeRunner> HostResolverManager::CreateDohProbeRunner(
+     ResolveContext* resolve_context) {
+   DCHECK(resolve_context);
+   DCHECK(registered_contexts_.HasObserver(resolve_context));
+-  if (!dns_client_ || !dns_client_->CanUseSecureDnsTransactions()) {
++  if (IoncoreDoh() || !dns_client_ ||
++      !dns_client_->CanUseSecureDnsTransactions()) {
+     return nullptr;
+   }
+
+diff --git net/dns/host_resolver_manager_job.cc net/dns/host_resolver_manager_job.cc
+index 06fd2075938073335395518bf0c76985f8d6b4cd..346bcafd0dcc086fb26bd3e8f1b43ddda48591bc 100644
+--- net/dns/host_resolver_manager_job.cc
++++ net/dns/host_resolver_manager_job.cc
+@@ -4,7 +4,9 @@
+
+ #include "net/dns/host_resolver_manager_job.h"
+
++#include <atomic>
+ #include <deque>
++#include <iterator>
+ #include <memory>
+ #include <optional>
+ #include <set>
+@@ -12,12 +14,15 @@
+ #include <vector>
+
+ #include "base/containers/linked_list.h"
++#include "base/containers/span.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/safe_ref.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
+ #include "base/time/time.h"
+ #include "net/base/address_family.h"
+ #include "net/base/features.h"
+@@ -37,13 +42,27 @@
+ #include "net/dns/host_resolver_mdns_task.h"
+ #include "net/dns/host_resolver_nat64_task.h"
+ #include "net/dns/host_resolver_system_task.h"
++#include "net/dns/ioncore_doh.h"
+ #include "net/dns/public/dns_query_type.h"
+ #include "net/dns/public/secure_dns_mode.h"
+ #include "net/log/net_log_with_source.h"
+ #include "url/url_constants.h"
+
++namespace {
++std::atomic<IoncoreDohLookup> ioncore_doh{nullptr};
++}
++
++extern "C" NET_EXPORT bool ioncore_install_doh_v1(IoncoreDohLookup lookup) {
++  IoncoreDohLookup expected = nullptr;
++  return lookup && ioncore_doh.compare_exchange_strong(expected, lookup);
++}
++
+ namespace net {
+
++IoncoreDohLookup IoncoreDoh() {
++  return ioncore_doh.load();
++}
++
+ namespace {
+
+ // Default TTL for successful resolutions with HostResolverSystemTask.
+@@ -76,6 +95,39 @@ bool ContainsIcannNameCollisionIp(const std::vector<IPEndPoint>& endpoints) {
+   return false;
+ }
+
++HostCache::Entry ResolveIoncore(std::string host, AddressFamily family) {
++  IoncoreDnsQuery query = {};
++  const HostCache::Entry failed(ERR_NAME_NOT_RESOLVED,
++                                HostCache::Entry::SOURCE_DNS);
++  if (host.empty() || host.size() >= std::size(query.hostname) ||
++      host.find('\0') != std::string::npos) {
++    return failed;
++  }
++  base::span(query.hostname)
++      .first(host.size())
++      .copy_from(base::as_byte_span(host));
++  const uint32_t count = IoncoreDoh()(&query);
++  if (!count || count > std::size(query.addresses)) {
++    return failed;
++  }
++  std::vector<IPEndPoint> endpoints;
++  for (const auto& record : base::span(query.addresses).first(count)) {
++    if (record[0] != 4 && record[0] != 16) {
++      return failed;
++    }
++    IPAddress address{base::span(record).subspan(1u, record[0])};
++    if (family == ADDRESS_FAMILY_UNSPECIFIED ||
++        GetAddressFamily(address) == family) {
++      endpoints.emplace_back(address, 0);
++    }
++  }
++  if (endpoints.empty() || ContainsIcannNameCollisionIp(endpoints)) {
++    return failed;
++  }
++  return HostCache::Entry(OK, std::move(endpoints), {host},
++                          HostCache::Entry::SOURCE_DNS);
++}
++
+ // Creates NetLog parameters for HOST_RESOLVER_MANAGER_JOB_ATTACH/DETACH events.
+ base::Value::Dict NetLogJobAttachParams(const NetLogSource& source,
+                                         RequestPriority priority) {
+@@ -423,7 +475,8 @@ void HostResolverManager::Job::RunNextTask() {
+   // dispatcher.
+   if (!dispatched_ &&
+       (next_task == TaskType::DNS || next_task == TaskType::SYSTEM ||
+-       next_task == TaskType::MDNS)) {
++       next_task == TaskType::MDNS ||
++       (next_task == TaskType::SECURE_DNS && IoncoreDoh()))) {
+     dispatched_ = true;
+     job_running_ = false;
+     Schedule(false);
+@@ -698,6 +751,24 @@ void HostResolverManager::Job::InsecureCacheLookup() {
+ }
+
+ void HostResolverManager::Job::StartDnsTask(bool secure) {
++  if (IoncoreDoh()) {
++    CHECK(secure && tasks_.empty());
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&ResolveIoncore,
++                       std::string(key_.host.GetHostnameWithoutBrackets()),
++                       HostResolver::DnsQueryTypeSetToAddressFamily(
++                           key_.query_types)),
++        base::BindOnce(
++            [](base::WeakPtr<Job> job, HostCache::Entry result) {
++              if (job) {
++                job->CompleteRequests(result, base::TimeDelta(), false, true,
++                                      TaskType::SECURE_DNS);
++              }
++            },
++            weak_ptr_factory_.GetWeakPtr()));
++    return;
++  }
+   DCHECK_EQ(secure, !dispatched_);
+   DCHECK_EQ(dispatched_ ? 1 : 0, num_occupied_job_slots_);
+   DCHECK(!resolver_->ShouldForceSystemResolverDueToTestOverride());
+diff --git net/dns/host_resolver_system_task.cc net/dns/host_resolver_system_task.cc
+index 83329302c5adf6c0d2ca6e8a2abeb315150f312e..a4263386ea44bf21d97bc0c7b2d67f3c9a552c38 100644
+--- net/dns/host_resolver_system_task.cc
++++ net/dns/host_resolver_system_task.cc
+@@ -41,6 +41,7 @@
+ #include "net/dns/dns_names_util.h"
+ #include "net/dns/host_resolver_cache.h"
+ #include "net/dns/host_resolver_internal_result.h"
++#include "net/dns/ioncore_doh.h"
+ #include "net/dns/public/dns_query_type.h"
+ #include "net/dns/public/host_resolver_source.h"
+
+@@ -322,6 +323,13 @@ void HostResolverSystemTask::Start(SystemDnsResultsCallback results_cb) {
+   DCHECK(!results_cb_);
+   results_cb_ = std::move(results_cb);
+   net_log_.BeginEvent(NetLogEventType::HOST_RESOLVER_SYSTEM_TASK);
++  if (IoncoreDoh()) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&HostResolverSystemTask::OnLookupComplete,
++                                  weak_ptr_factory_.GetWeakPtr(), 0u,
++                                  AddressList(), 0, ERR_BLOCKED_BY_CLIENT));
++    return;
++  }
+   StartLookupAttempt();
+ }
+
+@@ -542,6 +550,9 @@ int SystemHostResolverCall(const std::string& host,
+                            AddressList* addrlist,
+                            int* os_error_opt,
+                            handles::NetworkHandle network) {
++  if (IoncoreDoh()) {
++    return ERR_BLOCKED_BY_CLIENT;
++  }
+   struct addrinfo hints = {0};
+   hints.ai_family = AddressFamilyToAF(address_family);
+
+diff --git net/dns/ioncore_doh.h net/dns/ioncore_doh.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c9f82fe03d9c74d5be978041390cfe3b13040f0
+--- /dev/null
++++ net/dns/ioncore_doh.h
+@@ -0,0 +1,21 @@
++#ifndef NET_DNS_IONCORE_DOH_H_
++#define NET_DNS_IONCORE_DOH_H_
++
++#include <stdint.h>
++
++#include "net/base/net_export.h"
++
++struct IoncoreDnsQuery {
++  uint8_t hostname[255];
++  uint8_t addresses[32][17];
++};
++
++using IoncoreDohLookup = uint32_t (*)(IoncoreDnsQuery*);
++
++extern "C" NET_EXPORT bool ioncore_install_doh_v1(IoncoreDohLookup lookup);
++
++namespace net {
++IoncoreDohLookup IoncoreDoh();
++}
++
++#endif

@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ioncore::Profile;
 use ioncore_render::{
     recovery::Extent,
     worker::{Command, Event, RenderWorker},
@@ -15,7 +16,11 @@ use winit::{
     window::{Window, WindowId},
 };
 
-pub fn run(smoke: bool, force_x11: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    profile: &Profile,
+    smoke: bool,
+    force_x11: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if smoke && !cfg!(debug_assertions) {
         return Err("--surface-smoke requires a debug build for fault injection".into());
     }
@@ -29,6 +34,7 @@ pub fn run(smoke: bool, force_x11: bool) -> Result<(), Box<dyn std::error::Error
     let _ = force_x11;
     let event_loop = builder.build()?;
     let mut app = App {
+        profile,
         window: None,
         worker: None,
         pending_extent: None,
@@ -62,7 +68,8 @@ pub fn run(smoke: bool, force_x11: bool) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-struct App {
+struct App<'a> {
+    profile: &'a Profile,
     window: Option<Arc<Window>>,
     worker: Option<RenderWorker>,
     pending_extent: Option<Extent>,
@@ -74,7 +81,7 @@ struct App {
     restore_at: Option<Instant>,
 }
 
-impl App {
+impl App<'_> {
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
         tracing::error!(%message, "native window failed");
         self.error = Some(message);
@@ -162,14 +169,19 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler for App<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
+        let title = if self.profile.is_private() {
+            "Ioncore — private"
+        } else {
+            "Ioncore — native renderer"
+        };
         let window = match event_loop.create_window(
             Window::default_attributes()
-                .with_title("Ioncore — native renderer")
+                .with_title(title)
                 .with_inner_size(PhysicalSize::new(1280, 800)),
         ) {
             Ok(window) => Arc::new(window),

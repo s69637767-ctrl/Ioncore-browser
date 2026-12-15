@@ -6,7 +6,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{OnceLock, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -287,9 +287,14 @@ impl Database {
 }
 
 type Job = Box<dyn FnOnce(&mut Database) + Send>;
+struct Worker {
+    sender: mpsc::SyncSender<Job>,
+    stopped: oneshot::Receiver<Result<()>>,
+}
+
 #[derive(Clone)]
 pub struct Storage {
-    sender: mpsc::SyncSender<Job>,
+    worker: Arc<Worker>,
     dimensions: usize,
 }
 
@@ -304,6 +309,7 @@ impl Storage {
         }
         let (sender, receiver) = mpsc::sync_channel::<Job>(32);
         let (ready, opened) = oneshot::channel();
+        let (finished, stopped) = oneshot::channel();
         thread::Builder::new()
             .name("ioncore-storage".into())
             .spawn(move || match Database::open(&path, dimensions) {
@@ -314,13 +320,24 @@ impl Storage {
                     for job in receiver {
                         job(&mut db);
                     }
+                    let result = db.connection.close().map_err(|(_, error)| error.into());
+                    let _ = finished.send(result);
                 }
                 Err(error) => {
                     let _ = ready.send(Err(error));
                 }
             })?;
         opened.await.map_err(|_| StorageError::Closed)??;
-        Ok(Self { sender, dimensions })
+        Ok(Self {
+            worker: Arc::new(Worker { sender, stopped }),
+            dimensions,
+        })
+    }
+
+    pub async fn close(self) -> Result<()> {
+        let worker = Arc::try_unwrap(self.worker).map_err(|_| StorageError::Busy)?;
+        drop(worker.sender);
+        worker.stopped.await.map_err(|_| StorageError::Closed)?
     }
 
     async fn call<T: Send + 'static>(
@@ -328,7 +345,8 @@ impl Storage {
         operation: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (sender, receiver) = oneshot::channel();
-        self.sender
+        self.worker
+            .sender
             .try_send(Box::new(move |db| {
                 let _ = sender.send(operation(db));
             }))

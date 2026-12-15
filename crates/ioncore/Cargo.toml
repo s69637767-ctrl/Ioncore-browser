@@ -7,10 +7,22 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+ioncore-net = { path = "../ioncore-net" }
 ioncore-render = { path = "../ioncore-render" }
+ioncore-storage = { path = "../ioncore-storage" }
+tokio = { version = "1.48", features = ["rt-multi-thread", "time", "net", "fs"] }
+url = "2.5"
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+tempfile = "3"
+tokio = { version = "1.48", features = ["macros"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [lints]
 workspace = true

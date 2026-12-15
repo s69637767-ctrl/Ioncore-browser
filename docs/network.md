@@ -1,19 +1,58 @@
-# Сеть: реализованный модуль и граница Chromium
+# Сеть и интеграция с Chromium
+
+## Резолвер профиля
 
 `ioncore-net` использует Hickory 0.26.4, HTTP/2 DoH, rustls/ring и WebPKI
 корни. `DohEndpoint` принимает TLS hostname и 1–8 заранее известных IP.
-Конфигурация содержит только HTTPS/443 `/dns-query`; system-config feature
-отключён, hosts file и TCP fallback отключены. Нет libc-resolve для bootstrap.
-До 32 одновременных запросов, timeout 3 секунды на попытку, одна попытка,
-cache 256 записей. Ошибка TLS/DoH возвращается вызывающему без plaintext fallback.
-Обработку IDN вызывающий выполняет до передачи endpoint hostname (ASCII).
+Профиль использует `1.1.1.1:443` с проверкой имени `cloudflare-dns.com`.
+`HttpsOnly` перед созданием соединения сверяет IP, HTTPS, порт, TLS-имя и
+`/dns-query`. Функции system-config и чтения hosts отключены. При ошибке
+TLS/DoH нет повторного запроса через TCP, UDP или системный резолвер.
+Ограничения составляют 32 одновременных запроса, одну попытку с таймаутом
+3 секунды, до 5 секунд на поиск адресов и 256 записей в общем кэше клонов.
+IP-литералы возвращаются сразу. Доменные имена проходят IDNA-проверку.
+Однокомпонентные имена, `.local`, `.localhost` и `.onion` отклоняются.
 
-`EgressPolicy` запрещает TCP/UDP destination 53, стандартные STUN/TURN
+`EgressPolicy` запрещает TCP/UDP destination 53, 5353, 5355, стандартные STUN/TURN
 3478/5349 и 19302–19309 до создания сокета. UDP API отдаёт только connected
 peer с приватным сокетом. Произвольный код, создающий собственные сокеты,
 этим Rust API не ограничен. DNS-over-TLS и сторонние DNS APIs модуль не использует.
 
-В `config/network/` подготовлены:
+## Проверка `ResolveHost` в Linux/X11
+
+На закреплённой версии Chromium [патч](../native/patches/strict_doh.patch)
+добавляет `ioncore_install_doh_v1` в `libnet.so`. Стенд устанавливает обработчик
+перед `CefExecuteProcess` и `CefInitialize` и проверяет отказ при передаче
+нулевого указателя или повторной установке. Без установки хука патч сохраняет
+поведение Chromium по умолчанию. Сетевая служба стенда работает внутри хоста.
+
+Для адресных запросов `HostResolverManager` оставляет только задачу
+`SECURE_DNS`. Поток из `base::ThreadPool` вызывает обработчик через структуру
+размером 799 байт. Он получает до 32 адресов IPv4/IPv6. Пустой или некорректный
+ответ завершает запрос с `ERR_NAME_NOT_RESOLVED`. Для этого пути отключены
+системные задачи, встроенные DNS-транзакции, hosts, mDNS и NAT64. Результат
+возвращается через `WeakPtr` на исходную последовательность Chromium.
+
+После [установки патча и сборки CEF](../native/patches/README.md#strict_dohpatch)
+запустите из корня репозитория следующие команды.
+
+```sh
+native/cef_doh_probe/run.sh
+native/cef_doh_probe/run.sh --live
+```
+
+Скрипт собирает Rust cdylib с `cef-doh` и C++ хост. В обоих запусках
+`printer.local` должен завершиться ошибкой до вызова обработчика. Для
+`example.com` первый запуск принудительно возвращает ноль адресов, второй
+вызывает `ioncore_doh_lookup_v1` через Hickory и требует хотя бы один адрес.
+Только второй запуск требует доступа к публичному DoH-серверу.
+Песочница Linux включена. `libsandbox_linux_sandbox_services.so` загружается
+до `libc` для работы `dlsym(RTLD_NEXT)`. Скрипт отклоняет ошибки `dlsym` в
+логах и сохраняет результаты в `$IONCORE_NATIVE/validation/cef-doh-*`.
+
+## Границы проверки
+
+Каталог `config/network/` содержит шаблоны развёртывания.
 
 - nftables template для выделенного browser UID, IPv4 и IPv6, всех его процессов;
 - Windows Firewall helper для явного списка browser/subprocess exe, обоих протоколов;
@@ -21,15 +60,9 @@ peer с приватным сокетом. Произвольный код, со
 - startup resolver rule для закреплённого bootstrap IP DoH endpoint без system DNS;
 - желаемая deny policy для PeerConnection/STUN/TURN, включая TCP/TLS.
 
-Конфигурации не установлены в ОС и не загружаются текущим бинарником. Нельзя
-запускать Chromium и считать его изолированным только по наличию этих файлов.
-Нужны launcher, применение правил до запуска дочерних процессов, проверка
-покрытия всех executable/UID и отказ от запуска при ошибке policy deployment.
-`chromium-args.txt` закрепляет DoH hostname за provisioned IP, сохраняя TLS SNI
-и проверку имени и не запрашивая его через plaintext system DNS. Этот startup
-аргумент и managed policy ещё не подключены к CEF. CEF потребует собственного
-подключения policy/preferences; поведение обычного Chrome policy loader не
-предполагается.
+Конфигурации не установлены в ОС и не загружаются текущим бинарником или
+стендом. Для развёртывания нужны применение правил до запуска дочерних
+процессов, проверка покрытия всех executable/UID и отказ от запуска при ошибке.
 Правила UID/exe не блокируют DNS, делегированный системному broker (например,
 Windows DNS Client service). Такой обход также нужно запретить в Chromium;
 проверять только пакеты, отправленные browser PID, недостаточно.
@@ -40,10 +73,11 @@ PeerConnection. Пустой ICE list/JS override не защищает от с�
 дополнительный слой. До подключения hook и packet capture в browser/network/
 renderer processes полный запрет STUN/TURN не подтверждён.
 
-Тесты проверяют отсутствие plaintext transports в конфигурации, IPv4/IPv6
-socket denial, фактический TLS ClientHello на локальном DoH peer и ошибку при
-оборванном TLS. Успешный запрос публичного DoH, certificate failure и packet
-capture всех процессов входят в дальнейшую интеграционную приёмку.
+`cargo test -p ioncore-net --features cef-doh --locked` проверяет выбор
+транспорта, запрет портов IPv4/IPv6, ABI, TLS ClientHello, обрыв TLS и отказ
+при несовпадении имени сертификата. Локальный сервер HTTP/2 проверяет SNI,
+путь и тип запроса, возвращает A и AAAA. После остановки сервера повторный
+запрос через клон резолвера использует кэш.
 
 Опциональный live smoke: `cargo run -p ioncore-net --example doh_lookup --locked`.
 Сеть в обычных unit-тестах не требуется. На Linux live smoke успешно выполнил

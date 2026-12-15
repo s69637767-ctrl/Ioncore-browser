@@ -1,4 +1,29 @@
-# CEF producer lease patch
+# Патчи CEF и Chromium
+
+## strict_doh.patch
+
+Патч применяется отдельно к `chromium/src` на ревизии из
+`native/cef-source-lock.json` после синхронизации исходников и до сборки.
+При остановленном Ninja выполните из корня репозитория Ioncore следующие
+команды для подготовленной по [инструкции](../../docs/cef-native-build.md)
+компонентной сборки Linux.
+
+```sh
+export IONCORE_NATIVE=${IONCORE_NATIVE:-/home/kila/ioncore-native}
+src="$IONCORE_NATIVE/chromium/src"
+patch_file="$PWD/native/patches/strict_doh.patch"
+git -C "$src" apply -p0 --check "$patch_file"
+git -C "$src" apply -p0 "$patch_file"
+git -C "$src" apply -p0 --reverse --check "$patch_file"
+python3 tools/build_cef.py --root "$IONCORE_NATIVE" libcef libcef_dll_wrapper
+```
+
+Для уже пропатченного дерева достаточно обратной проверки. Сборка требует
+`concurrent_links=1`, launcher запускает Ninja с `-j1 -l1`.
+Порядок загрузки библиотек и проверка `ResolveHost` описаны в
+[документации стенда](../../docs/network.md).
+
+## CEF producer lease patch
 
 `osr_producer_lease.patch` добавляет producer-side удержание accelerated OSR
 кадров в закреплённый Chromium/CEF checkout. Это источник истины: CEF build

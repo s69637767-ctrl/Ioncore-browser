@@ -7,9 +7,10 @@ use std::{
 };
 
 use crate::Profile;
-use ioncore_storage::SearchHit;
+use ioncore_storage::{SearchHit, SiteRule};
+use tokio::runtime::Runtime;
 
-use super::{embed::embed, hints};
+use super::{ai, embed::Embedder};
 
 const REQUEST_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 64;
@@ -29,6 +30,30 @@ pub enum StorageEvent {
         tab: u64,
         page_id: i64,
         result: Result<(), String>,
+    },
+    Rule {
+        seq: u64,
+        tab: u64,
+        host: String,
+        result: Result<Option<SiteRule>, String>,
+    },
+    RuleGenerated {
+        seq: u64,
+        result: Result<SiteRule, String>,
+    },
+    RuleEnabled {
+        seq: u64,
+        host: String,
+        enabled: bool,
+        result: Result<bool, String>,
+    },
+    RuleDeleted {
+        seq: u64,
+        host: String,
+        result: Result<bool, String>,
+    },
+    HistoryCleared {
+        result: Result<u64, String>,
     },
 }
 
@@ -50,6 +75,29 @@ enum Request {
         label: String,
         at: i64,
     },
+    RuleFor {
+        seq: u64,
+        tab: u64,
+        host: String,
+    },
+    GenerateRule {
+        seq: u64,
+        domain: String,
+        url: String,
+        prompt: String,
+        at: i64,
+    },
+    SetRuleEnabled {
+        seq: u64,
+        host: String,
+        enabled: bool,
+        at: i64,
+    },
+    DeleteRule {
+        seq: u64,
+        host: String,
+    },
+    ClearHistory,
     Close {
         done: SyncSender<Result<(), String>>,
     },
@@ -115,6 +163,59 @@ impl StorageService {
         })
     }
 
+    pub fn request_rule(&self, seq: u64, tab: u64, host: String) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::RuleFor { seq, tab, host })
+    }
+
+    pub fn generate_rule(
+        &self,
+        seq: u64,
+        domain: String,
+        url: String,
+        prompt: String,
+        at: i64,
+    ) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::GenerateRule {
+            seq,
+            domain,
+            url,
+            prompt,
+            at,
+        })
+    }
+
+    pub fn set_rule_enabled(&self, seq: u64, host: String, enabled: bool, at: i64) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::SetRuleEnabled {
+            seq,
+            host,
+            enabled,
+            at,
+        })
+    }
+
+    pub fn delete_rule(&self, seq: u64, host: String) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::DeleteRule { seq, host })
+    }
+
+    pub fn clear_history(&self) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::ClearHistory)
+    }
+
     pub fn poll(&self, limit: usize) -> Vec<StorageEvent> {
         let mut events = Vec::new();
         for _ in 0..limit {
@@ -155,6 +256,23 @@ impl StorageService {
     }
 }
 
+fn generate_and_store(
+    runtime: &Runtime,
+    profile: &Profile,
+    domain: &str,
+    url: &str,
+    prompt: &str,
+    at: i64,
+) -> Result<SiteRule, String> {
+    let config = ai::AiConfig::from_env()?;
+    let client = profile.https_client().map_err(error_text)?;
+    let rule = runtime.block_on(ai::generate_rule(&client, &config, domain, url, prompt, at))?;
+    runtime
+        .block_on(profile.upsert_site_rule(rule.clone()))
+        .map_err(error_text)?;
+    Ok(rule)
+}
+
 fn run(
     profile: Profile,
     requests: Receiver<Request>,
@@ -164,15 +282,34 @@ fn run(
         .enable_all()
         .build()
         .map_err(error_text)?;
+    let embedder = (!profile.is_private()).then(Embedder::spawn);
     let mut profile = Some(profile);
     let mut outcome = Ok(());
     while let Ok(request) = requests.recv() {
         match request {
             Request::Search { seq, text, limit } => {
                 let result = match profile.as_ref() {
-                    Some(profile) => runtime
-                        .block_on(hints::search(profile, &text, limit))
-                        .map_err(error_text),
+                    Some(profile) if !profile.is_private() => {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            match embedder.as_ref() {
+                                Some(embedder) => match embedder.embed_blocking(trimmed) {
+                                    Ok(vector) => runtime
+                                        .block_on(profile.search(
+                                            trimmed.to_owned(),
+                                            Some(vector),
+                                            limit,
+                                        ))
+                                        .map_err(error_text),
+                                    Err(error) => Err(error),
+                                },
+                                None => Err("embedder unavailable".into()),
+                            }
+                        }
+                    }
+                    Some(_) => Err("history disabled in private mode".into()),
                     None => Err("storage is closing".into()),
                 };
                 let _ = events.try_send(StorageEvent::Search { seq, result });
@@ -184,21 +321,27 @@ fn run(
                 at,
             } => {
                 let result = match profile.as_ref() {
-                    Some(profile) => {
+                    Some(profile) if !profile.is_private() => {
                         let prompt = format!("{title} {url}");
-                        let vector = embed(&prompt);
-                        runtime
-                            .block_on(profile.record_visit(
-                                ioncore_storage::Page {
-                                    url: url.clone(),
-                                    title: title.clone(),
-                                    body: String::new(),
-                                },
-                                at,
-                                Some(vector),
-                            ))
-                            .map_err(error_text)
+                        match embedder.as_ref() {
+                            Some(embedder) => match embedder.embed_blocking(&prompt) {
+                                Ok(vector) => runtime
+                                    .block_on(profile.record_visit(
+                                        ioncore_storage::Page {
+                                            url: url.clone(),
+                                            title: title.clone(),
+                                            body: String::new(),
+                                        },
+                                        at,
+                                        Some(vector),
+                                    ))
+                                    .map_err(error_text),
+                                Err(error) => Err(error),
+                            },
+                            None => Err("embedder unavailable".into()),
+                        }
                     }
+                    Some(_) => Err("history disabled in private mode".into()),
                     None => Err("storage is closing".into()),
                 };
                 let _ = events.try_send(StorageEvent::Recorded { tab, url, result });
@@ -210,9 +353,10 @@ fn run(
                 at,
             } => {
                 let result = match profile.as_ref() {
-                    Some(profile) => runtime
+                    Some(profile) if !profile.is_private() => runtime
                         .block_on(profile.bookmark(page_id, label, at))
                         .map_err(error_text),
+                    Some(_) => Err("history disabled in private mode".into()),
                     None => Err("storage is closing".into()),
                 };
                 let _ = events.try_send(StorageEvent::Bookmarked {
@@ -220,6 +364,77 @@ fn run(
                     page_id,
                     result,
                 });
+            }
+            Request::RuleFor { seq, tab, host } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.rule_for_host(host.clone()))
+                        .map_err(error_text),
+                    Some(_) => Err("site rules disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::Rule {
+                    seq,
+                    tab,
+                    host,
+                    result,
+                });
+            }
+            Request::GenerateRule {
+                seq,
+                domain,
+                url,
+                prompt,
+                at,
+            } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => {
+                        generate_and_store(&runtime, profile, &domain, &url, &prompt, at)
+                    }
+                    Some(_) => Err("AI rules disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::RuleGenerated { seq, result });
+            }
+            Request::SetRuleEnabled {
+                seq,
+                host,
+                enabled,
+                at,
+            } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.set_rule_enabled(host.clone(), enabled, at))
+                        .map_err(error_text),
+                    Some(_) => Err("site rules disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::RuleEnabled {
+                    seq,
+                    host,
+                    enabled,
+                    result,
+                });
+            }
+            Request::DeleteRule { seq, host } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.delete_site_rule(host.clone()))
+                        .map_err(error_text),
+                    Some(_) => Err("site rules disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::RuleDeleted { seq, host, result });
+            }
+            Request::ClearHistory => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.clear_history())
+                        .map_err(error_text),
+                    Some(_) => Err("history disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::HistoryCleared { result });
             }
             Request::Close { done } => {
                 let result = match profile.take() {
@@ -237,6 +452,9 @@ fn run(
         if outcome.is_ok() {
             outcome = result;
         }
+    }
+    if let Some(mut embedder) = embedder {
+        embedder.shutdown();
     }
     outcome
 }
@@ -287,6 +505,90 @@ mod tests {
         let profile = Profile::open(Some(root.path().to_path_buf()), false).await?;
         assert_eq!(profile.recent_visits(2).await?.len(), 1);
         profile.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_service_routes_rule_and_clear_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let profile = Profile::open(Some(root.path().to_path_buf()), false).await?;
+        let mut service = StorageService::spawn(profile).map_err(std::io::Error::other)?;
+        assert!(service.request_rule(1, 9, "example.test".into()));
+        assert!(service.set_rule_enabled(2, "example.test".into(), true, 10));
+        assert!(service.delete_rule(3, "example.test".into()));
+        assert!(service.clear_history());
+        let mut seen = Vec::new();
+        for _ in 0..2000 {
+            seen.extend(service.poll(16));
+            let done = seen
+                .iter()
+                .any(|event| matches!(event, StorageEvent::HistoryCleared { .. }))
+                && seen
+                    .iter()
+                    .any(|event| matches!(event, StorageEvent::Rule { seq: 1, .. }))
+                && seen
+                    .iter()
+                    .any(|event| matches!(event, StorageEvent::RuleEnabled { seq: 2, .. }))
+                && seen
+                    .iter()
+                    .any(|event| matches!(event, StorageEvent::RuleDeleted { seq: 3, .. }));
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            StorageEvent::Rule {
+                seq: 1,
+                tab: 9,
+                result: Ok(None),
+                ..
+            }
+        )));
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            StorageEvent::RuleEnabled {
+                seq: 2,
+                result: Ok(false),
+                ..
+            }
+        )));
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            StorageEvent::RuleDeleted {
+                seq: 3,
+                result: Ok(false),
+                ..
+            }
+        )));
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, StorageEvent::HistoryCleared { result: Ok(0) }))
+        );
+        service.shutdown().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_service_is_private_for_rule_and_clear_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let profile = Profile::open(Some(root.path().to_path_buf()), true).await?;
+        let mut service = StorageService::spawn(profile).map_err(std::io::Error::other)?;
+        assert!(!service.request_rule(1, 1, "example.test".into()));
+        assert!(!service.generate_rule(
+            2,
+            "example.test".into(),
+            "https://example.test/".into(),
+            "dark".into(),
+            1
+        ));
+        assert!(!service.set_rule_enabled(3, "example.test".into(), true, 1));
+        assert!(!service.delete_rule(4, "example.test".into()));
+        assert!(!service.clear_history());
+        service.shutdown().map_err(std::io::Error::other)?;
         Ok(())
     }
 }

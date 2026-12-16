@@ -82,6 +82,38 @@ pub struct Bookmark {
     pub label: String,
     pub created_at: i64,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteRule {
+    pub domain: String,
+    pub css: String,
+    pub js: String,
+    pub enabled: bool,
+    pub updated_at: i64,
+}
+
+const SCHEMA_VERSION: i64 = 2;
+const MAX_RULE_BYTES: usize = 256 * 1024;
+
+fn validate_domain(domain: &str) -> Result<()> {
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain.is_ascii()
+        || domain.bytes().any(|byte| {
+            !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']'))
+        })
+    {
+        return Err(StorageError::Invalid("invalid rule domain"));
+    }
+    Ok(())
+}
+
+fn validate_rule(rule: &SiteRule) -> Result<()> {
+    validate_domain(&rule.domain)?;
+    if rule.css.len() > MAX_RULE_BYTES || rule.js.len() > MAX_RULE_BYTES {
+        return Err(StorageError::Invalid("site rule exceeds content limits"));
+    }
+    Ok(())
+}
 
 // The extension's C entry point is process-static. Register once before any
 // worker opens a connection; never unregister while connections may exist.
@@ -127,7 +159,7 @@ impl Database {
         let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(3))?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 1 {
+        if version > SCHEMA_VERSION {
             return Err(StorageError::Schema);
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -157,7 +189,7 @@ impl Database {
         // Re-read after acquiring the migration lock: another opener may have
         // created the schema between our initial version check and BEGIN.
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > 1 {
+        if version > SCHEMA_VERSION {
             return Err(StorageError::Schema);
         }
         if version == 0 {
@@ -166,6 +198,7 @@ impl Database {
                 CREATE TABLE history(id INTEGER PRIMARY KEY, page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE, visited_at INTEGER NOT NULL);
                 CREATE INDEX history_recent ON history(visited_at DESC);
                 CREATE TABLE bookmarks(page_id INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE, label TEXT NOT NULL, created_at INTEGER NOT NULL);
+                CREATE TABLE site_rules(domain TEXT PRIMARY KEY, css TEXT NOT NULL, js TEXT NOT NULL, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL);
                 CREATE VIRTUAL TABLE pages_fts USING fts5(title, body, content='pages', content_rowid='id', tokenize='unicode61');
                 CREATE TRIGGER pages_ai AFTER INSERT ON pages BEGIN INSERT INTO pages_fts(rowid,title,body) VALUES(new.id,new.title,new.body); END;
                 CREATE TRIGGER pages_ad AFTER DELETE ON pages BEGIN INSERT INTO pages_fts(pages_fts,rowid,title,body) VALUES('delete',old.id,old.title,old.body); DELETE FROM page_vectors WHERE rowid=old.id; END;
@@ -175,7 +208,12 @@ impl Database {
                 "CREATE VIRTUAL TABLE page_vectors USING vec0(embedding float[{dimensions}]);"
             ))?;
             tx.execute("INSERT INTO storage_meta VALUES(1,?1)", [dimensions as i64])?;
-            tx.pragma_update(None, "user_version", 1)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else if version == 1 {
+            tx.execute_batch(
+                "CREATE TABLE site_rules(domain TEXT PRIMARY KEY, css TEXT NOT NULL, js TEXT NOT NULL, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         let stored: i64 = tx.query_row(
             "SELECT dimensions FROM storage_meta WHERE id=1",
@@ -224,6 +262,79 @@ impl Database {
         }
         self.connection.execute("INSERT INTO bookmarks(page_id,label,created_at) VALUES(?1,?2,?3) ON CONFLICT(page_id) DO UPDATE SET label=excluded.label", params![id,label,at])?;
         Ok(())
+    }
+
+    fn upsert_rule(&self, rule: &SiteRule) -> Result<()> {
+        validate_rule(rule)?;
+        self.connection.execute(
+            "INSERT INTO site_rules(domain,css,js,enabled,updated_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(domain) DO UPDATE SET css=excluded.css,js=excluded.js,enabled=excluded.enabled,updated_at=excluded.updated_at",
+            params![rule.domain, rule.css, rule.js, i64::from(rule.enabled), rule.updated_at],
+        )?;
+        Ok(())
+    }
+
+    fn set_rule_enabled(&self, domain: &str, enabled: bool, at: i64) -> Result<bool> {
+        validate_domain(domain)?;
+        let changed = self.connection.execute(
+            "UPDATE site_rules SET enabled=?1,updated_at=?2 WHERE domain=?3",
+            params![i64::from(enabled), at, domain],
+        )?;
+        Ok(changed > 0)
+    }
+
+    fn delete_rule(&self, domain: &str) -> Result<bool> {
+        validate_domain(domain)?;
+        Ok(self
+            .connection
+            .execute("DELETE FROM site_rules WHERE domain=?1", [domain])?
+            > 0)
+    }
+
+    fn rule_for_host(&self, host: &str) -> Result<Option<SiteRule>> {
+        validate_domain(host)?;
+        let mut statement = self.connection.prepare(
+            "SELECT domain,css,js,enabled,updated_at FROM site_rules WHERE ?1=domain OR substr(?1,-length(domain)-1)='.'||domain ORDER BY length(domain) DESC LIMIT 1",
+        )?;
+        let mut rows = statement.query([host])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(SiteRule {
+                domain: row.get(0)?,
+                css: row.get(1)?,
+                js: row.get(2)?,
+                enabled: row.get::<_, i64>(3)? != 0,
+                updated_at: row.get(4)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    fn rules(&self) -> Result<Vec<SiteRule>> {
+        Ok(self
+            .connection
+            .prepare("SELECT domain,css,js,enabled,updated_at FROM site_rules ORDER BY domain")?
+            .query_map([], |row| {
+                Ok(SiteRule {
+                    domain: row.get(0)?,
+                    css: row.get(1)?,
+                    js: row.get(2)?,
+                    enabled: row.get::<_, i64>(3)? != 0,
+                    updated_at: row.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn clear_history(&mut self) -> Result<u64> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute("DELETE FROM history", [])? as u64;
+        tx.execute(
+            "DELETE FROM pages WHERE id NOT IN (SELECT page_id FROM bookmarks)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     fn search(&self, text: &str, vector: Option<Vec<f32>>, limit: usize) -> Result<Vec<SearchHit>> {
@@ -399,6 +510,29 @@ impl Storage {
             Ok(())
         })
         .await
+    }
+    pub async fn upsert_rule(&self, rule: SiteRule) -> Result<()> {
+        validate_rule(&rule)?;
+        self.call(move |db| db.upsert_rule(&rule)).await
+    }
+    pub async fn set_rule_enabled(&self, domain: String, enabled: bool, at: i64) -> Result<bool> {
+        validate_domain(&domain)?;
+        self.call(move |db| db.set_rule_enabled(&domain, enabled, at))
+            .await
+    }
+    pub async fn delete_rule(&self, domain: String) -> Result<bool> {
+        validate_domain(&domain)?;
+        self.call(move |db| db.delete_rule(&domain)).await
+    }
+    pub async fn rule_for_host(&self, host: String) -> Result<Option<SiteRule>> {
+        validate_domain(&host)?;
+        self.call(move |db| db.rule_for_host(&host)).await
+    }
+    pub async fn rules(&self) -> Result<Vec<SiteRule>> {
+        self.call(|db| db.rules()).await
+    }
+    pub async fn clear_history(&self) -> Result<u64> {
+        self.call(|db| db.clear_history()).await
     }
     /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
     /// reported; checkpointing never silently claims a fully flushed database.

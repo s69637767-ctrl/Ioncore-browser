@@ -17,6 +17,9 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod https;
+pub use https::HttpsClient;
+
 #[cfg(feature = "cef-doh")]
 mod cef;
 #[cfg(feature = "cef-doh")]
@@ -43,6 +46,12 @@ pub enum NetError {
     Timeout,
     #[error("DoH returned no IP addresses")]
     NoAddresses,
+    #[error("HTTPS URL rejected: {0}")]
+    Url(&'static str),
+    #[error("TLS error: {0}")]
+    Tls(String),
+    #[error("HTTP response error: {0}")]
+    Http(String),
 }
 
 /// Bootstrap addresses must be provisioned by trusted configuration, never by

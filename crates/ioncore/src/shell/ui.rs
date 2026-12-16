@@ -3,7 +3,7 @@
 //! vertices are emitted in normalized device coordinates.
 
 use ioncore_render::compositor::UiScreen;
-use ioncore_storage::SearchHit;
+use ioncore_storage::{SearchHit, SiteRule};
 
 use super::{
     font::{Atlas, NOMINAL_LOGICAL_PIXELS},
@@ -19,6 +19,14 @@ const TAB_GAP: f32 = 4.0;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 200.0;
 const NEW_TAB_WIDTH: f32 = 28.0;
+const ACTION_BUTTON_WIDTH: f32 = 28.0;
+const ACTION_BUTTON_STEP: f32 = 32.0;
+const ACTION_BUTTON_COUNT: usize = 3;
+pub const PANEL_WIDTH: f32 = 520.0;
+pub const PANEL_ROW_HEIGHT: f32 = 24.0;
+pub const DOWNLOAD_PANEL_HEIGHT: f32 = 144.0;
+pub const AI_PANEL_HEIGHT: f32 = 176.0;
+const PANEL_HEADER_HEIGHT: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -78,12 +86,110 @@ fn button_rect(index: usize) -> Rect {
     }
 }
 
+fn action_button_rect(window_width: f32, index: usize) -> Rect {
+    let start = window_width - 8.0 - ACTION_BUTTON_COUNT as f32 * ACTION_BUTTON_STEP;
+    Rect {
+        x: start + index as f32 * ACTION_BUTTON_STEP + 2.0,
+        y: TAB_STRIP_HEIGHT + 6.0,
+        width: ACTION_BUTTON_WIDTH,
+        height: 24.0,
+    }
+}
+
 pub fn address_rect(window_width: f32) -> Rect {
+    let right_start = window_width - 8.0 - ACTION_BUTTON_COUNT as f32 * ACTION_BUTTON_STEP;
     Rect {
         x: 108.0,
         y: TAB_STRIP_HEIGHT + 6.0,
-        width: (window_width - 108.0 - 8.0).max(40.0),
+        width: (right_start - 8.0 - 108.0).max(40.0),
         height: 24.0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    None,
+    Downloads,
+    Ai,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadStatus {
+    pub id: u64,
+    pub path: String,
+    pub state: u8,
+    pub total: u64,
+    pub received: u64,
+}
+
+fn panel_rect(window_width: f32, panel: Panel) -> Option<Rect> {
+    let (height, width) = match panel {
+        Panel::None => return None,
+        Panel::Downloads => (DOWNLOAD_PANEL_HEIGHT, PANEL_WIDTH),
+        Panel::Ai => (AI_PANEL_HEIGHT, PANEL_WIDTH),
+    };
+    let width = width.min((window_width - 16.0).max(240.0));
+    Some(Rect {
+        x: 8.0,
+        y: CHROME_HEIGHT + 4.0,
+        width,
+        height,
+    })
+}
+
+fn panel_close_rect(panel: Rect) -> Rect {
+    Rect {
+        x: panel.x + panel.width - 24.0,
+        y: panel.y + 2.0,
+        width: 20.0,
+        height: PANEL_HEADER_HEIGHT - 4.0,
+    }
+}
+
+pub fn ai_input_rect(window_width: f32) -> Rect {
+    let Some(panel) = panel_rect(window_width, Panel::Ai) else {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    };
+    Rect {
+        x: panel.x + 8.0,
+        y: panel.y + 76.0,
+        width: panel.width - 16.0,
+        height: 24.0,
+    }
+}
+
+fn ai_button_rect(window_width: f32, index: usize) -> Rect {
+    let Some(panel) = panel_rect(window_width, Panel::Ai) else {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    };
+    let widths = [90.0, 90.0, 78.0];
+    let mut x = panel.x + 8.0;
+    for (position, width) in widths.iter().enumerate() {
+        if position == index {
+            return Rect {
+                x,
+                y: panel.y + 108.0,
+                width: *width,
+                height: 26.0,
+            };
+        }
+        x += width + 8.0;
+    }
+    Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
     }
 }
 
@@ -99,6 +205,14 @@ pub enum Hit {
     Reload,
     Address,
     Hint(usize),
+    Downloads,
+    AiPanel,
+    ClearData,
+    PanelClose,
+    AiPrompt,
+    AiGenerate,
+    RuleToggle,
+    RuleDelete,
 }
 
 pub fn hit_test(
@@ -149,12 +263,50 @@ pub fn hit_test(
         if button_rect(2).contains(x, y) {
             return Hit::Reload;
         }
+        for index in 0..ACTION_BUTTON_COUNT {
+            if action_button_rect(window_width, index).contains(x, y) {
+                return match index {
+                    0 => Hit::Downloads,
+                    1 => Hit::AiPanel,
+                    _ => Hit::ClearData,
+                };
+            }
+        }
         if address.contains(x, y) {
             return Hit::Address;
         }
         return Hit::None;
     }
     Hit::Page
+}
+
+pub fn panel_hit_test(window_width: f32, panel: Panel, x: f32, y: f32) -> Option<Hit> {
+    let rect = panel_rect(window_width, panel)?;
+    if !rect.contains(x, y) {
+        return None;
+    }
+    if panel_close_rect(rect).contains(x, y) {
+        return Some(Hit::PanelClose);
+    }
+    match panel {
+        Panel::None => Some(Hit::None),
+        Panel::Downloads => Some(Hit::None),
+        Panel::Ai => {
+            if ai_input_rect(window_width).contains(x, y) {
+                return Some(Hit::AiPrompt);
+            }
+            if ai_button_rect(window_width, 0).contains(x, y) {
+                return Some(Hit::AiGenerate);
+            }
+            if ai_button_rect(window_width, 1).contains(x, y) {
+                return Some(Hit::RuleToggle);
+            }
+            if ai_button_rect(window_width, 2).contains(x, y) {
+                return Some(Hit::RuleDelete);
+            }
+            Some(Hit::None)
+        }
+    }
 }
 
 pub fn page_logical_size(window_width: f32, window_height: f32) -> (f32, f32) {
@@ -261,6 +413,24 @@ impl Editor {
         }
     }
 
+    pub fn copy(&self) -> Option<String> {
+        self.select_all.then(|| self.text.clone())
+    }
+
+    pub fn cut(&mut self) -> Option<String> {
+        if !self.select_all {
+            return None;
+        }
+        self.select_all = false;
+        self.cursor = 0;
+        Some(std::mem::take(&mut self.text))
+    }
+
+    pub fn select_all(&mut self) {
+        self.select_all = true;
+        self.cursor = self.text.len();
+    }
+
     pub fn home(&mut self) {
         self.select_all = false;
         self.cursor = 0;
@@ -277,6 +447,14 @@ pub struct UiState<'a> {
     pub editing: Option<(&'a str, usize)>,
     pub hints: &'a [SearchHit],
     pub selected_hint: Option<usize>,
+    pub panel: Panel,
+    pub downloads: &'a [DownloadStatus],
+    pub active_rule: Option<&'a SiteRule>,
+    pub host: Option<&'a str>,
+    pub ai_editing: Option<(&'a str, usize)>,
+    pub ai_pending: bool,
+    pub private: bool,
+    pub status: Option<&'a str>,
 }
 
 struct Painter<'a> {
@@ -580,6 +758,31 @@ pub fn build(
         );
     }
 
+    for (index, label) in ["DL", "AI", "CLR"].iter().enumerate() {
+        let rect = action_button_rect(width, index);
+        let active_panel = matches!((index, state.panel), (0, Panel::Downloads) | (1, Panel::Ai));
+        painter.rect(
+            rect,
+            if active_panel {
+                BG_HINT_SELECTED
+            } else {
+                BG_BUTTON
+            },
+            1.0,
+        );
+        let size = if label.len() > 2 { 10.0 } else { 12.0 };
+        let label_width = painter.measure(label, size);
+        let text_x = rect.x + ((rect.width - label_width) * 0.5).max(2.0);
+        painter.text(text_x, rect.y, rect.height, label, size, TEXT);
+    }
+    if let Some(status) = state.status {
+        let max_width = (width - 220.0).clamp(80.0, 280.0);
+        let visible = painter.elide(status, 12.0, max_width);
+        let text_width = painter.measure(&visible, 12.0);
+        let x = (width - 8.0 - text_width).max(8.0);
+        painter.text(x, 0.0, TAB_STRIP_HEIGHT, &visible, 12.0, TEXT_DIM);
+    }
+
     let hint_rows = state.hints.len().min(MAX_HINTS);
     for index in 0..hint_rows {
         let Some(hit) = state.hints.get(index) else {
@@ -602,6 +805,151 @@ pub fn build(
         painter.text(rect.x + 8.0, rect.y, rect.height, &visible, 13.0, TEXT);
     }
 
+    if let Some(panel) = panel_rect(width, state.panel) {
+        painter.rect(panel, BG_HINT_SELECTED, 0.82);
+        let title = match state.panel {
+            Panel::Downloads => "Downloads",
+            Panel::Ai => "AI site rule",
+            Panel::None => "",
+        };
+        painter.text(
+            panel.x + 8.0,
+            panel.y,
+            PANEL_HEADER_HEIGHT,
+            title,
+            13.0,
+            TEXT,
+        );
+        let close = panel_close_rect(panel);
+        painter.text(close.x + 4.0, close.y, close.height, "×", 13.0, TEXT_DIM);
+        match state.panel {
+            Panel::Downloads => {
+                if state.downloads.is_empty() {
+                    painter.text(
+                        panel.x + 8.0,
+                        panel.y + PANEL_HEADER_HEIGHT,
+                        PANEL_ROW_HEIGHT,
+                        "No downloads yet",
+                        12.0,
+                        TEXT_DIM,
+                    );
+                }
+                for (index, download) in state.downloads.iter().rev().take(4).enumerate() {
+                    let row_y = panel.y + PANEL_HEADER_HEIGHT + index as f32 * PANEL_ROW_HEIGHT;
+                    let name = std::path::Path::new(&download.path)
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or(&download.path);
+                    let state_text = match download.state {
+                        0 => {
+                            if download.total > 0 {
+                                format!("{name}  {} / {} B", download.received, download.total)
+                            } else {
+                                format!("{name}  {} B", download.received)
+                            }
+                        }
+                        1 => format!("{name}  complete"),
+                        _ => format!("{name}  failed"),
+                    };
+                    let visible = painter.elide(&state_text, 12.0, (panel.width - 24.0).max(0.0));
+                    painter.text(panel.x + 8.0, row_y, PANEL_ROW_HEIGHT, &visible, 12.0, TEXT);
+                }
+            }
+            Panel::Ai => {
+                let host_text = match state.host {
+                    Some(host) if !host.is_empty() => format!("Host: {host}"),
+                    _ => "Host: none".to_owned(),
+                };
+                painter.text(
+                    panel.x + 8.0,
+                    panel.y + 28.0,
+                    20.0,
+                    &host_text,
+                    12.0,
+                    TEXT_DIM,
+                );
+                let rule_text = if state.private {
+                    "Rules are disabled in private mode".to_owned()
+                } else if state.ai_pending {
+                    "Generating rule...".to_owned()
+                } else {
+                    match state.active_rule {
+                        Some(rule) if rule.enabled => "Rule enabled".to_owned(),
+                        Some(_) => "Rule disabled".to_owned(),
+                        None => "No rule for this host".to_owned(),
+                    }
+                };
+                painter.text(
+                    panel.x + 8.0,
+                    panel.y + 48.0,
+                    20.0,
+                    &rule_text,
+                    12.0,
+                    TEXT_DIM,
+                );
+                let input = ai_input_rect(width);
+                painter.rect(input, BG_ADDRESS_EDIT, 1.0);
+                let (prompt_text, cursor) = match state.ai_editing {
+                    Some((text, cursor)) => (text.to_owned(), Some(cursor)),
+                    None => (String::new(), None),
+                };
+                let inner_x = input.x + 8.0;
+                let inner_width = (input.width - 16.0).max(0.0);
+                if let Some(cursor) = cursor {
+                    let prefix = prompt_text
+                        .get(..cursor.min(prompt_text.len()))
+                        .unwrap_or("");
+                    let cursor_x = inner_x + painter.measure(prefix, 13.0);
+                    painter.rect(
+                        Rect {
+                            x: cursor_x.min(input.x + input.width - 4.0),
+                            y: input.y + 4.0,
+                            width: 1.5,
+                            height: input.height - 8.0,
+                        },
+                        ACCENT,
+                        1.0,
+                    );
+                    let visible = painter.elide(&prompt_text, 13.0, inner_width);
+                    painter.text(inner_x, input.y, input.height, &visible, 13.0, TEXT);
+                } else {
+                    let placeholder = if state.private {
+                        "AI disabled in private mode"
+                    } else {
+                        "Click to describe a style, Enter to generate"
+                    };
+                    let visible = painter.elide(placeholder, 12.0, inner_width);
+                    painter.text(inner_x, input.y, input.height, &visible, 12.0, TEXT_DIM);
+                }
+                for (index, label) in ["Generate", "Toggle", "Delete"].iter().enumerate() {
+                    let button = ai_button_rect(width, index);
+                    painter.rect(button, BG_BUTTON, 1.0);
+                    let enabled = !state.private
+                        && match index {
+                            1 | 2 => state.active_rule.is_some(),
+                            0 => !state.ai_pending,
+                            _ => true,
+                        };
+                    painter.text(
+                        button.x + 8.0,
+                        button.y,
+                        button.height,
+                        label,
+                        12.0,
+                        if enabled { TEXT } else { TEXT_DIM },
+                    );
+                }
+                let help = if state.private {
+                    "Private mode keeps rules and history out of SQLite"
+                } else {
+                    "CSS and JS are stored locally and applied on page load"
+                };
+                painter.text(panel.x + 8.0, panel.y + 140.0, 20.0, help, 11.0, TEXT_DIM);
+            }
+            Panel::None => {}
+        }
+    }
+
     painter.screen
 }
 
@@ -609,6 +957,7 @@ pub fn build(
 mod tests {
     use super::*;
     use crate::shell::font;
+    use url::Url;
 
     #[test]
     fn editor_edits_on_char_boundaries_and_replaces_selection() {
@@ -700,6 +1049,14 @@ mod tests {
             editing: Some(("example", 3)),
             hints: &[],
             selected_hint: None,
+            panel: Panel::None,
+            downloads: &[],
+            active_rule: None,
+            host: Some("example.com"),
+            ai_editing: None,
+            ai_pending: false,
+            private: false,
+            status: None,
         };
         let scene = build(1000.0, 700.0, &atlas, &state);
         let expected_top = 1.0 - 2.0 * CHROME_HEIGHT / 700.0;
@@ -710,5 +1067,94 @@ mod tests {
         assert!(!scene.texts.is_empty());
         assert_eq!(scene.texts.len() % 6, 0);
         assert_eq!(page_logical_size(1000.0, 700.0), (1000.0, 636.0));
+    }
+
+    #[test]
+    fn panels_and_editor_clipboard_operations_work() {
+        let mut editor = Editor::new("example");
+        assert_eq!(editor.copy().as_deref(), Some("example"));
+        assert_eq!(editor.cut().as_deref(), Some("example"));
+        assert!(editor.text.is_empty());
+        editor.insert_text("rust");
+        editor.select_all();
+        assert_eq!(editor.copy().as_deref(), Some("rust"));
+        let mut tabs = Tabs::new();
+        tabs.open("https://example.com/");
+        let width = 1000.0;
+        let height = 700.0;
+        let downloads_x = action_button_rect(width, 0).x + 4.0;
+        let ai_x = action_button_rect(width, 1).x + 4.0;
+        let clear_x = action_button_rect(width, 2).x + 4.0;
+        let y = TAB_STRIP_HEIGHT + 16.0;
+        assert_eq!(
+            hit_test(width, height, &tabs, 0, downloads_x, y),
+            Hit::Downloads
+        );
+        assert_eq!(hit_test(width, height, &tabs, 0, ai_x, y), Hit::AiPanel);
+        assert_eq!(
+            hit_test(width, height, &tabs, 0, clear_x, y),
+            Hit::ClearData
+        );
+        let download_rect = panel_rect(width, Panel::Downloads).unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        });
+        assert_eq!(
+            panel_hit_test(
+                width,
+                Panel::Downloads,
+                download_rect.x + 10.0,
+                download_rect.y + 10.0
+            ),
+            Some(Hit::None)
+        );
+        let ai_rect = panel_rect(width, Panel::Ai).unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        });
+        assert_eq!(
+            panel_hit_test(
+                width,
+                Panel::Ai,
+                panel_close_rect(ai_rect).x + 2.0,
+                panel_close_rect(ai_rect).y + 2.0
+            ),
+            Some(Hit::PanelClose)
+        );
+        let input = ai_input_rect(width);
+        assert_eq!(
+            panel_hit_test(width, Panel::Ai, input.x + 2.0, input.y + 2.0),
+            Some(Hit::AiPrompt)
+        );
+        let generate = ai_button_rect(width, 0);
+        assert_eq!(
+            panel_hit_test(width, Panel::Ai, generate.x + 2.0, generate.y + 2.0),
+            Some(Hit::AiGenerate)
+        );
+        assert_eq!(
+            panel_hit_test(width, Panel::Ai, 900.0, CHROME_HEIGHT + 300.0),
+            None
+        );
+    }
+
+    #[test]
+    fn url_hosts_are_normalized() {
+        assert_eq!(
+            Url::parse("https://Docs.Example.Test:443/path")
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned)),
+            Some("docs.example.test".to_owned())
+        );
+        let _ = DownloadStatus {
+            id: 1,
+            path: "/tmp/file".into(),
+            state: 0,
+            total: 2,
+            received: 1,
+        };
     }
 }

@@ -26,6 +26,14 @@ typedef struct ioncore_cef_callbacks {
   void (*on_accelerated_paint)(uint64_t tag, int type, const void* info);
   // Fail-closed signal: CEF fell back to software paint.
   void (*on_software_paint)(uint64_t tag);
+  // A popup/new-tab target URL was intercepted from OnBeforePopup.
+  void (*on_popup)(uint64_t tag, const char* url);
+  // Download progress update. |state| is 0 active, 1 complete, 2 failed/canceled.
+  void (*on_download_update)(uint64_t tag, uint64_t id, int state,
+                             uint64_t total, uint64_t received,
+                             const char* path);
+  // Asynchronous browsing data/cache cleanup finished.
+  void (*on_cache_cleared)(void);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that
@@ -53,6 +61,20 @@ void ioncore_cef_stop(uint64_t tag);
 void ioncore_cef_close(uint64_t tag, int force);
 void ioncore_cef_set_hidden(uint64_t tag, int hidden);
 void ioncore_cef_set_focus(uint64_t tag, int focus);
+
+// Configures the directory used for automatic downloads (must end in a path
+// separator or be an existing directory). Returns 1 on success.
+int ioncore_cef_set_download_dir(const char* directory);
+
+// Executes |code| in the main frame of |tag| (UTF-8 JavaScript source).
+int ioncore_cef_execute_js(uint64_t tag, const char* code);
+
+// Frame editing action: 0 copy, 1 cut, 2 paste, 3 select all.
+int ioncore_cef_frame_action(uint64_t tag, int action);
+
+// Asynchronously clears cookies, connections and on-disk HTTP/GPU caches.
+// Returns 1 when the cleanup was accepted; on_cache_cleared reports completion.
+int ioncore_cef_clear_cache(void);
 
 // Input forwarding. Coordinates are view-relative logical pixels.
 void ioncore_cef_mouse_move(uint64_t tag, int x, int y, uint32_t modifiers,

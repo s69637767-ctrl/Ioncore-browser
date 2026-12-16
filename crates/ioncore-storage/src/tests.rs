@@ -217,3 +217,95 @@ async fn close_requires_the_last_handle_and_releases_sqlite()
     assert!(!dir.path().join("browser.db-shm").try_exists()?);
     Ok(())
 }
+
+#[tokio::test]
+async fn site_rules_upsert_inheritance_toggle_and_delete()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Storage::open(dir.path().join("rules.db"), 2).await?;
+    let broad = SiteRule {
+        domain: "example.test".into(),
+        css: "body{color:red}".into(),
+        js: "console.log(1)".into(),
+        enabled: true,
+        updated_at: 10,
+    };
+    let narrow = SiteRule {
+        domain: "docs.example.test".into(),
+        css: "body{color:blue}".into(),
+        js: String::new(),
+        enabled: true,
+        updated_at: 20,
+    };
+    db.upsert_rule(broad.clone()).await?;
+    db.upsert_rule(narrow.clone()).await?;
+    assert_eq!(
+        db.rule_for_host("docs.example.test".into()).await?,
+        Some(narrow.clone())
+    );
+    assert_eq!(
+        db.rule_for_host("www.example.test".into()).await?,
+        Some(broad.clone())
+    );
+    assert_eq!(db.rule_for_host("other.test".into()).await?, None);
+    assert_eq!(db.rules().await?.len(), 2);
+    assert!(
+        db.set_rule_enabled("docs.example.test".into(), false, 30)
+            .await?
+    );
+    let mut disabled = narrow.clone();
+    disabled.enabled = false;
+    disabled.updated_at = 30;
+    assert_eq!(
+        db.rule_for_host("docs.example.test".into()).await?,
+        Some(disabled)
+    );
+    assert_eq!(
+        db.rule_for_host("www.example.test".into()).await?,
+        Some(broad.clone())
+    );
+    let mut updated = broad;
+    updated.css = "body{color:green}".into();
+    updated.updated_at = 40;
+    db.upsert_rule(updated.clone()).await?;
+    assert_eq!(
+        db.rule_for_host("example.test".into()).await?,
+        Some(updated)
+    );
+    assert!(db.delete_rule("example.test".into()).await?);
+    assert!(!db.delete_rule("example.test".into()).await?);
+    assert!(
+        db.upsert_rule(SiteRule {
+            domain: "bad domain".into(),
+            css: String::new(),
+            js: String::new(),
+            enabled: true,
+            updated_at: 0,
+        })
+        .await
+        .is_err()
+    );
+    db.checkpoint().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn clear_history_removes_visits_and_unbookmarked_pages()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Storage::open(dir.path().join("clear.db"), 2).await?;
+    let kept = db
+        .record_visit(page("https://kept.test", "kept"), 10, Some(vec![1., 0.]))
+        .await?;
+    db.record_visit(page("https://gone.test", "gone"), 20, Some(vec![0., 1.]))
+        .await?;
+    db.bookmark(kept, "kept".into(), 30).await?;
+    assert_eq!(db.clear_history().await?, 2);
+    assert!(db.recent_visits(10).await?.is_empty());
+    assert_eq!(db.bookmarks(10).await?.len(), 1);
+    let hits = db.search("gone".into(), None, 10).await?;
+    assert!(hits.is_empty());
+    assert_eq!(db.search("kept".into(), None, 10).await?.len(), 1);
+    db.checkpoint().await?;
+    Ok(())
+}

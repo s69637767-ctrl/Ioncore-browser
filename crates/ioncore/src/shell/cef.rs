@@ -25,6 +25,8 @@ type OnBeforeClose = extern "C" fn(u64);
 type OnString = extern "C" fn(u64, *const c_char);
 type OnLoading = extern "C" fn(u64, c_int, c_int, c_int);
 type OnPaint = extern "C" fn(u64, c_int, *const c_void);
+type OnDownload = extern "C" fn(u64, u64, c_int, u64, u64, *const c_char);
+type OnCacheCleared = extern "C" fn();
 
 #[repr(C)]
 struct Callbacks {
@@ -36,6 +38,9 @@ struct Callbacks {
     on_loading_state: OnLoading,
     on_accelerated_paint: OnPaint,
     on_software_paint: OnBeforeClose,
+    on_popup: OnString,
+    on_download_update: OnDownload,
+    on_cache_cleared: OnCacheCleared,
 }
 
 unsafe extern "C" {
@@ -86,6 +91,10 @@ unsafe extern "C" {
         character: u16,
         unmodified_character: u16,
     );
+    fn ioncore_cef_set_download_dir(directory: *const c_char) -> c_int;
+    fn ioncore_cef_execute_js(tag: u64, code: *const c_char) -> c_int;
+    fn ioncore_cef_frame_action(tag: u64, action: c_int) -> c_int;
+    fn ioncore_cef_clear_cache() -> c_int;
 }
 
 #[derive(Debug)]
@@ -114,6 +123,19 @@ pub enum BridgeEvent {
     PaintAccepted {
         tag: u64,
     },
+    Popup {
+        tag: u64,
+        url: String,
+    },
+    Download {
+        tag: u64,
+        id: u64,
+        state: i32,
+        total: u64,
+        received: u64,
+        path: String,
+    },
+    CacheCleared,
     Failed {
         tag: u64,
         message: String,
@@ -142,6 +164,9 @@ static CALLBACKS: Callbacks = Callbacks {
     on_loading_state,
     on_accelerated_paint,
     on_software_paint,
+    on_popup,
+    on_download_update,
+    on_cache_cleared,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -259,6 +284,35 @@ extern "C" fn on_software_paint(tag: u64) {
         tag,
         message: "CEF fell back to software paint; leased accelerated OSR is required".into(),
     });
+}
+
+extern "C" fn on_popup(tag: u64, url: *const c_char) {
+    push_event(BridgeEvent::Popup {
+        tag,
+        url: callback_string(url),
+    });
+}
+
+extern "C" fn on_download_update(
+    tag: u64,
+    id: u64,
+    state: c_int,
+    total: u64,
+    received: u64,
+    path: *const c_char,
+) {
+    push_event(BridgeEvent::Download {
+        tag,
+        id,
+        state,
+        total,
+        received,
+        path: callback_string(path),
+    });
+}
+
+extern "C" fn on_cache_cleared() {
+    push_event(BridgeEvent::CacheCleared);
 }
 
 fn cstring(text: &str) -> Option<CString> {
@@ -531,4 +585,35 @@ pub fn key(
             unmodified_character,
         );
     };
+}
+
+pub fn set_download_dir(directory: &Path) -> bool {
+    let Some(directory) = path_cstring(directory) else {
+        return false;
+    };
+    // SAFETY: the path is a live NUL-terminated string for the call.
+    unsafe { ioncore_cef_set_download_dir(directory.as_ptr()) != 0 }
+}
+
+pub fn execute_js(tag: u64, code: &str) -> bool {
+    let Some(code) = cstring(code) else {
+        return false;
+    };
+    // SAFETY: code is a live NUL-terminated UTF-8 string for the call.
+    unsafe { ioncore_cef_execute_js(tag, code.as_ptr()) != 0 }
+}
+
+pub const FRAME_COPY: i32 = 0;
+pub const FRAME_CUT: i32 = 1;
+pub const FRAME_PASTE: i32 = 2;
+pub const FRAME_SELECT_ALL: i32 = 3;
+
+pub fn frame_action(tag: u64, action: i32) -> bool {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_frame_action(tag, action) != 0 }
+}
+
+pub fn clear_cache() -> bool {
+    // SAFETY: called on the main/UI thread after CEF initialization.
+    unsafe { ioncore_cef_clear_cache() != 0 }
 }

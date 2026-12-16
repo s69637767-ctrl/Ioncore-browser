@@ -19,6 +19,9 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", 
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+
 [dev-dependencies]
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 tempfile = "3"

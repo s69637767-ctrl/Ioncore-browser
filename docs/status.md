@@ -8,13 +8,13 @@
 | 2. Графика | winit + wgpu, CEF OSR, FrameLease, DMA-BUF/Vulkan и DXGI/DX12 consumer | Этап закрыт для стенда Linux/X11 на GTX 1650. Windows GPU и подключение CEF к основному окну остаются отдельными задачами |
 | 3. Сеть / SQLite | Hickory DoH в CEF ResolveHost, профиль SQLite WAL/FTS5/vec0, приватный режим | Закрыт для профиля приложения и стенда Linux/X11. Системные правила сети не установлены |
 | 4. IPC / вкладки | CEF OSR в основном окне, lease-конвейер, вкладки, навигация, UI, история/закладки/подсказки | Закрыт для Linux/X11 x86-64; Windows, Wayland и IME остаются вне проверки |
-| 5. AI / RAG | Критерии памяти и kill-switch описаны | Реализация не начата |
+| 5. AI / RAG | Clipboard/hotkeys, popup/downloads, очистка кэша/истории, AI-стилинг через DoH HTTPS, локальный MiniLM или fallback | Реализован и проверен unit-тестами и аппаратным smoke на Linux/X11 x86-64; Windows/Wayland вне проверки |
 | 6. UI / аудио | Критерии viewport и разрешений описаны | Реализация не начата |
 
 Бинарник создаёт профиль, нативное окно и swapchain. В сборке с feature
 `cef-shell` на Linux/X11 Chromium OSR встраивается в основное окно; без feature
 запускаются профиль, surface smoke и графический worker без веб-контента.
-Этапы 5–6 не начаты.
+Этап 5 реализован для Linux/X11 x86-64, этап 6 не начат.
 Сеть описана в [network.md](network.md), БД — в [storage.md](storage.md).
 Для [протокола FrameLease](cef-frame-lease.md) требуется сборка CEF с патчами
 Ioncore. Аппаратная проверка стенда выполняется в
@@ -250,7 +250,7 @@ DISPLAY=:0 ./target/debug/ioncore \
 Он штатно завершился с кодом 0 и сообщением:
 
 ```text
-Browser smoke passed: https://example.com/ loaded, paints 1, leases completed 1, unused 0, quarantined 0.
+Browser smoke passed: https://example.com/ loaded, paints 2, leases completed 2, unused 0, quarantined 0.
 ```
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked
@@ -267,3 +267,60 @@ Unit-тесты покрывают вкладки, нормализацию omni
 загружает сетевые URL через strict DoH и `NetworkServiceInProcess2`. В обоих
 текущих dev-запусках CEF включён `no_sandbox=1`; sandbox-процессы CEF остаются
 отдельной задачей.
+
+## Реализованная часть этапа 5
+
+В `shell::clipboard` отдельный OS-поток X11 обслуживает `CLIPBOARD` через
+bounded-каналы, отвечает на `SelectionRequest` (`UTF8_STRING`/`STRING`/`TEXT`/
+`TARGETS`) и асинхронно забирает чужой текст с таймаутом; при отсутствии
+X11-дисплея сервис деградирует без паники. `Ctrl+C/X/V/A` работают в адресной
+строке, AI-промпте и на странице через `CefFrame::Copy/Cut/Paste/SelectAll`.
+Добавлены `Ctrl+Tab/Shift+Tab`, `Alt+Left/Right`, `Ctrl+J` (Downloads),
+`Ctrl+G` (AI-панель), `Ctrl+Shift+Delete` (очистка).
+
+Popup-ссылки из `CefLifeSpanHandler::OnBeforePopup` открывают новую вкладку.
+`CefDownloadHandler` сохраняет файлы в `~/Downloads` (`IONCORE_DOWNLOAD_DIR`
+задаёт каталог), панель показывает до четырёх последних загрузок и прогресс.
+Очистка вызывает `CloseAllConnections` и `DeleteCookies`, затем фоновый поток
+удаляет только известные cache-подкаталоги; результат приходит через
+`on_cache_cleared` и опрашивается в `CefDoMessageLoopWork`. `clear_history`
+удаляет историю и незакладки, сохраняя закладки и правила.
+
+Схема SQLite v2 хранит `site_rules`, Profile предоставляет upsert/выбор по
+суффиксу домена/toggle/delete/clear_history, а StorageService маршрутизирует
+эти запросы и генерацию AI-правила. Вне `--private` OpenAI-совместимый запрос
+уходит через строгий `ioncore_net::https::HttpsClient` (DoH + rustls,
+без редиректов и plaintext fallback); ответ `{"css":"...","js":"..."}`
+превращается в доменное правило и инъецируется в активную вкладку как
+`<style>`/`<script>` с JSON-экранированием. В `--private` правила, AI,
+история и подсказки отключены.
+
+Эмбеддер `shell::embed` получил pure-Rust загрузчик safetensors, WordPiece и
+MiniLM (6 слоёв, 12 голов, 384 измерения) в отдельном потоке с bounded-очередью;
+при отсутствии `model.safetensors`/`vocab.txt` используется trigram-hash
+fallback. Проверка на внешней модели `all-MiniLM-L6-v2` (файлы модели не
+входят в репозиторий) подтвердила детерминированные нормализованные векторы и
+большую близость связанного текста; в `--private` embedder не запускается.
+
+`cargo test --workspace --offline --locked` и
+`cargo test -p ioncore --features cef-shell --offline --locked` прошли
+(23 shell unit-теста с feature и 1 ignored-тест MiniLM с внешней моделью,
+включая правила/AI/панели/clipboard-операции/fallback эмбеддера), clippy с `-D warnings` для workspace и `cef-shell` чист,
+`cargo fmt --all -- --check` чист. Аппаратный smoke выполнен на X11:
+
+```sh
+DISPLAY=:0 ./target/debug/ioncore --profile /tmp/opencode/ioncore-smoke-profile \
+  --browser-smoke https://example.com/ --x11
+```
+
+Результат:
+
+```text
+Browser smoke passed: https://example.com/ loaded, paints 2, leases completed 2, unused 0, quarantined 0.
+```
+
+Ограничения этапа 5: проверка clipboard и панелей выполнена unit-тестами и
+сборкой, но не отдельным ручным X11-сценарием копирования между приложениями;
+реальная генерация AI-правила требует внешнего OpenAI-совместимого endpoint,
+в автотестах проверены парсинг/экранирование и маршрутизация storage-сервиса;
+модель эмбеддингов устанавливается пользователем отдельно.

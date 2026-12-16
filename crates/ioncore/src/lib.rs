@@ -1,8 +1,8 @@
 use std::{env, io, path::PathBuf};
 
-use ioncore_net::{DohEndpoint, DohResolver};
+use ioncore_net::{DohEndpoint, DohResolver, HttpsClient};
 use ioncore_storage::{
-    Bookmark, Page, Result as StorageResult, SearchHit, Storage, StorageError, Visit,
+    Bookmark, Page, Result as StorageResult, SearchHit, SiteRule, Storage, StorageError, Visit,
 };
 use url::Url;
 
@@ -56,6 +56,18 @@ impl Profile {
         &self.resolver
     }
 
+    pub fn https_client(&self) -> Result<HttpsClient, ioncore_net::NetError> {
+        HttpsClient::new(self.resolver.clone())
+    }
+
+    fn normalize_host(host: &str) -> StorageResult<String> {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(StorageError::Invalid("site rule host is empty"));
+        }
+        Ok(host)
+    }
+
     pub fn is_private(&self) -> bool {
         self.storage.is_none()
     }
@@ -104,6 +116,42 @@ impl Profile {
         limit: usize,
     ) -> StorageResult<Vec<SearchHit>> {
         self.history()?.search(text, vector, limit).await
+    }
+
+    pub async fn upsert_site_rule(&self, mut rule: SiteRule) -> StorageResult<()> {
+        rule.domain = Self::normalize_host(&rule.domain)?;
+        self.history()?.upsert_rule(rule).await
+    }
+
+    pub async fn rule_for_host(&self, host: String) -> StorageResult<Option<SiteRule>> {
+        self.history()?
+            .rule_for_host(Self::normalize_host(&host)?)
+            .await
+    }
+
+    pub async fn set_rule_enabled(
+        &self,
+        domain: String,
+        enabled: bool,
+        at: i64,
+    ) -> StorageResult<bool> {
+        self.history()?
+            .set_rule_enabled(Self::normalize_host(&domain)?, enabled, at)
+            .await
+    }
+
+    pub async fn delete_site_rule(&self, domain: String) -> StorageResult<bool> {
+        self.history()?
+            .delete_rule(Self::normalize_host(&domain)?)
+            .await
+    }
+
+    pub async fn site_rules(&self) -> StorageResult<Vec<SiteRule>> {
+        self.history()?.rules().await
+    }
+
+    pub async fn clear_history(&self) -> StorageResult<u64> {
+        self.history()?.clear_history().await
     }
 
     pub async fn close(self) -> StorageResult<()> {

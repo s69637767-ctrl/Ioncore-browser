@@ -70,6 +70,21 @@ native/cef_doh_probe/run.sh --live
 Отдельный DoH-хук не запрещает WebRTC/STUN/TURN и не ограничивает произвольные
 сокеты renderer/GPU-процессов.
 
+## AI-клиент поверх строгого DoH
+
+`ioncore_net::https::HttpsClient` использует `DohResolver`, rustls/ring,
+WebPKI-корни и SNI, запрещает редиректы, plaintext fallback и небезопасные
+схемы, ограничивает размеры тела/заголовков и таймауты. `shell::ai` строит
+OpenAI-совместимый запрос `POST {IONCORE_AI_ENDPOINT}/chat/completions` с
+`IONCORE_AI_MODEL` (default `gpt-4o-mini`) и необязательным
+`Authorization: Bearer $IONCORE_AI_API_KEY`; endpoint обязателен и должен быть
+HTTPS. Ответ ограничен 512 KiB, извлечённое CSS/JS-правило — 200 KiB, промпт —
+4096 символов. Ожидается JSON-содержимое `{"css":"...","js":"..."}` (допускаются
+markdown fences). Запросы выполняются в storage-потоке через отдельный
+current-thread Tokio runtime, не на UI-потоке. В `--private` AI-запросы
+отключены. Сетевой доступ нужен только при явной генерации правила; unit-тесты
+используют локальные TLS/DoH фикстуры и внешнюю сеть не требуют.
+
 ## Границы проверки
 
 Каталог `config/network/` содержит шаблоны развёртывания.

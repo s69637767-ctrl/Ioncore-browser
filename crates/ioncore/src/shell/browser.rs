@@ -3,12 +3,14 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, mpsc::SyncSender, mpsc::TrySendError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use ioncore_render::{compositor::UiAssets, worker::Command};
-use ioncore_storage::SearchHit;
+use ioncore_storage::{SearchHit, SiteRule};
+use url::Url;
 use winit::{
     event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta},
     keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
@@ -18,18 +20,81 @@ use crate::{
     Profile,
     shell::{
         cef::{self, BridgeEvent},
+        clipboard::{ClipboardEvent, ClipboardService},
         font::{self, Atlas},
         hints::HINT_LIMIT,
         omnibox,
         storage::{StorageEvent, StorageService},
         tabs::Tabs,
-        ui::{self, Editor, Hit, MAX_HINTS, UiState},
+        ui::{self, DownloadStatus, Editor, Hit, MAX_HINTS, Panel, UiState},
     },
 };
 
 const EVENTFLAG_SHIFT_DOWN: u32 = 2;
 const EVENTFLAG_CONTROL_DOWN: u32 = 4;
 const EVENTFLAG_ALT_DOWN: u32 = 8;
+const REMOVE_RULE_JS: &str = "(() => { const style = document.getElementById('ioncore-rule-style'); if (style) style.remove(); const script = document.getElementById('ioncore-rule-script'); if (script) script.remove(); })();";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteTarget {
+    Address,
+    AiPrompt,
+}
+
+#[derive(Debug, Clone)]
+struct AiRequest {
+    seq: u64,
+    tab: u64,
+    host: String,
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn js_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            ch if u32::from(ch) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", u32::from(ch)));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn rule_injection_js(rule: &SiteRule) -> String {
+    let css = js_string(&rule.css);
+    let js = js_string(&rule.js);
+    format!(
+        "(() => {{ const css = {css}; const js = {js}; let style = document.getElementById('ioncore-rule-style'); if (!style) {{ style = document.createElement('style'); style.id = 'ioncore-rule-style'; (document.head || document.documentElement).appendChild(style); }} style.textContent = css; const old = document.getElementById('ioncore-rule-script'); if (old) old.remove(); if (js.length > 0) {{ const script = document.createElement('script'); script.id = 'ioncore-rule-script'; script.textContent = js; (document.head || document.documentElement).appendChild(script); }} }})();"
+    )
+}
+
+fn downloads_directory() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("IONCORE_DOWNLOAD_DIR") {
+        return PathBuf::from(explicit);
+    }
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .unwrap_or_else(std::env::temp_dir)
+}
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -187,9 +252,21 @@ fn virtual_key(code: KeyCode) -> i32 {
 
 pub struct Shell {
     storage: StorageService,
+    clipboard: ClipboardService,
     atlas: Atlas,
     tabs: Tabs,
     editor: Option<Editor>,
+    ai_editor: Option<Editor>,
+    panel: Panel,
+    downloads: Vec<DownloadStatus>,
+    active_rule: Option<SiteRule>,
+    rule_seq: u64,
+    rule_action_seq: u64,
+    ai_seq: u64,
+    ai_pending: Option<AiRequest>,
+    paste_target: Option<PasteTarget>,
+    cache_clear_pending: bool,
+    status: Option<String>,
     hints: Vec<SearchHit>,
     hint_seq: u64,
     selected_hint: Option<usize>,
@@ -230,13 +307,26 @@ impl Shell {
         };
         let atlas = font::bundled().map_err(|error| format!("font atlas: {error}"))?;
         let storage = StorageService::spawn(profile)?;
+        let clipboard = ClipboardService::spawn();
         let mut tabs = Tabs::new();
         tabs.open(&initial_url);
         Ok(Self {
             storage,
+            clipboard,
             atlas,
             tabs,
             editor: None,
+            ai_editor: None,
+            panel: Panel::None,
+            downloads: Vec::new(),
+            active_rule: None,
+            rule_seq: 0,
+            rule_action_seq: 0,
+            ai_seq: 0,
+            ai_pending: None,
+            paste_target: None,
+            cache_clear_pending: false,
+            status: None,
             hints: Vec::new(),
             hint_seq: 0,
             selected_hint: None,
@@ -270,6 +360,13 @@ impl Shell {
 
     pub fn attach(&mut self, sender: SyncSender<Command>, wake: Box<dyn Fn()>) {
         cef::install(sender.clone(), wake);
+        let downloads = downloads_directory();
+        if let Err(error) = std::fs::create_dir_all(&downloads) {
+            tracing::warn!(%error, path = %downloads.display(), "cannot create downloads directory");
+        }
+        if !cef::set_download_dir(&downloads) {
+            tracing::warn!("CEF rejected downloads directory");
+        }
         self.sender = Some(sender);
         self.assets_sent = false;
         self.ui_dirty = true;
@@ -280,6 +377,7 @@ impl Shell {
 
     pub fn shutdown(&mut self) -> Result<(), String> {
         self.sender = None;
+        self.clipboard.shutdown();
         self.storage.shutdown()
     }
 
@@ -307,11 +405,24 @@ impl Shell {
                 .editor
                 .as_ref()
                 .map(|editor| (editor.text.as_str(), editor.cursor));
+            let ai_editing = self
+                .ai_editor
+                .as_ref()
+                .map(|editor| (editor.text.as_str(), editor.cursor));
+            let host = self.tabs.active().and_then(|tab| url_host(&tab.url));
             let state = UiState {
                 tabs: &self.tabs,
                 editing,
                 hints: &self.hints,
                 selected_hint: self.selected_hint,
+                panel: self.panel,
+                downloads: &self.downloads,
+                active_rule: self.active_rule.as_ref(),
+                host: host.as_deref(),
+                ai_editing,
+                ai_pending: self.ai_pending.is_some(),
+                private: self.storage.is_private(),
+                status: self.status.as_deref(),
             };
             let scene = Arc::new(ui::build(self.width, self.height, &self.atlas, &state));
             if sender.try_send(Command::Ui(Some(scene))).is_ok() {
@@ -429,7 +540,9 @@ impl Shell {
             cef::set_focus(previous, false);
         }
         let tag = self.tabs.open(url);
+        self.reset_rule_state();
         self.clear_editor();
+        self.panel = Panel::None;
         cef::set_active(tag);
         if self.started && self.current_epoch > 0 {
             self.create_browser(tag, url)?;
@@ -452,7 +565,9 @@ impl Shell {
         }
         let next = self.tabs.close(tag);
         if was_active {
+            self.reset_rule_state();
             self.clear_editor();
+            self.panel = Panel::None;
             self.pointer_in_page = false;
             if let Some(next) = next {
                 cef::set_active(next);
@@ -481,7 +596,9 @@ impl Shell {
         if !self.tabs.select(tag) {
             return Ok(());
         }
+        self.reset_rule_state();
         self.clear_editor();
+        self.panel = Panel::None;
         self.pointer_in_page = false;
         cef::set_active(tag);
         if self.started && self.current_epoch > 0 {
@@ -507,6 +624,279 @@ impl Shell {
         self.clear_editor();
     }
 
+    fn set_status(&mut self, status: impl Into<String>) {
+        self.status = Some(status.into());
+        self.ui_dirty = true;
+    }
+
+    fn reset_rule_state(&mut self) {
+        self.active_rule = None;
+        self.ai_editor = None;
+        self.ai_pending = None;
+        self.paste_target = None;
+        self.rule_seq = self.rule_seq.wrapping_add(1);
+        self.rule_action_seq = self.rule_action_seq.wrapping_add(1);
+        self.ai_seq = self.ai_seq.wrapping_add(1);
+    }
+
+    fn host_for_tab(&self, tag: u64) -> Option<String> {
+        self.tabs.get(tag).and_then(|tab| url_host(&tab.url))
+    }
+
+    fn request_rule_for_active(&mut self) {
+        if self.storage.is_private() {
+            self.active_rule = None;
+            return;
+        }
+        let Some((tag, host)) = self
+            .tabs
+            .active()
+            .and_then(|tab| url_host(&tab.url).map(|host| (tab.id, host)))
+        else {
+            self.active_rule = None;
+            return;
+        };
+        self.rule_seq = self.rule_seq.wrapping_add(1);
+        let seq = self.rule_seq;
+        if !self.storage.request_rule(seq, tag, host) {
+            tracing::warn!("site rule request rejected by full storage queue");
+        }
+    }
+
+    fn inject_rule(&self, rule: &SiteRule) {
+        let Some(tag) = self.active_forward_tag() else {
+            return;
+        };
+        if !cef::execute_js(tag, &rule_injection_js(rule)) {
+            tracing::warn!("failed to inject site rule");
+        }
+    }
+
+    fn remove_rule_injection(&self) {
+        if let Some(tag) = self.active_forward_tag() {
+            cef::execute_js(tag, REMOVE_RULE_JS);
+        }
+    }
+
+    fn toggle_panel(&mut self, panel: Panel) {
+        if self.panel == panel {
+            self.panel = Panel::None;
+            self.ai_editor = None;
+        } else {
+            self.panel = panel;
+            if panel != Panel::Ai {
+                self.ai_editor = None;
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn focus_ai_prompt(&mut self) {
+        self.panel = Panel::Ai;
+        if self.storage.is_private() {
+            self.ai_editor = None;
+            self.set_status("AI rules are disabled in private mode");
+            return;
+        }
+        if self.ai_editor.is_none() {
+            self.ai_editor = Some(Editor::new(""));
+        }
+        self.editor = None;
+        self.clear_hints();
+        self.ui_dirty = true;
+    }
+
+    fn store_clipboard(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.clipboard.store(text) {
+            self.set_status("Clipboard is unavailable");
+        }
+    }
+
+    fn copy_focused(&mut self) {
+        if let Some(editor) = self.ai_editor.as_ref() {
+            if let Some(text) = editor.copy() {
+                self.store_clipboard(text);
+            }
+        } else if let Some(editor) = self.editor.as_ref() {
+            if let Some(text) = editor.copy() {
+                self.store_clipboard(text);
+            }
+        } else if let Some(tag) = self.active_forward_tag() {
+            cef::frame_action(tag, cef::FRAME_COPY);
+        }
+    }
+
+    fn cut_focused(&mut self) {
+        if let Some(editor) = self.ai_editor.as_mut() {
+            if let Some(text) = editor.cut() {
+                self.store_clipboard(text);
+                self.ui_dirty = true;
+            }
+        } else if let Some(editor) = self.editor.as_mut() {
+            if let Some(text) = editor.cut() {
+                self.store_clipboard(text);
+                self.on_editor_changed();
+            }
+        } else if let Some(tag) = self.active_forward_tag() {
+            cef::frame_action(tag, cef::FRAME_CUT);
+        }
+    }
+
+    fn select_all_focused(&mut self) {
+        if let Some(editor) = self.ai_editor.as_mut() {
+            editor.select_all();
+            self.ui_dirty = true;
+        } else if let Some(editor) = self.editor.as_mut() {
+            editor.select_all();
+            self.ui_dirty = true;
+        } else if let Some(tag) = self.active_forward_tag() {
+            cef::frame_action(tag, cef::FRAME_SELECT_ALL);
+        }
+    }
+
+    fn paste_focused(&mut self) {
+        if self.ai_editor.is_some() {
+            self.paste_target = Some(PasteTarget::AiPrompt);
+        } else if self.editor.is_some() {
+            self.paste_target = Some(PasteTarget::Address);
+        } else {
+            if let Some(tag) = self.active_forward_tag() {
+                cef::frame_action(tag, cef::FRAME_PASTE);
+            }
+            return;
+        }
+        if !self.clipboard.request_fetch() {
+            self.paste_target = None;
+            self.set_status("Clipboard is unavailable");
+        }
+    }
+
+    fn submit_ai_prompt(&mut self) -> Result<(), String> {
+        if self.storage.is_private() {
+            self.set_status("AI rules are disabled in private mode");
+            return Ok(());
+        }
+        let prompt = self
+            .ai_editor
+            .take()
+            .map(|editor| editor.text)
+            .unwrap_or_default();
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            self.set_status("Enter an AI styling prompt");
+            return Ok(());
+        }
+        let Some((tab, host, url)) = self
+            .tabs
+            .active()
+            .and_then(|tab| url_host(&tab.url).map(|host| (tab.id, host, tab.url.clone())))
+        else {
+            self.set_status("AI styling requires an HTTP(S) page");
+            return Ok(());
+        };
+        self.ai_seq = self.ai_seq.wrapping_add(1);
+        let seq = self.ai_seq;
+        self.ai_pending = Some(AiRequest {
+            seq,
+            tab,
+            host: host.clone(),
+        });
+        self.status = Some(format!("Generating AI rule for {host}..."));
+        if !self
+            .storage
+            .generate_rule(seq, host, url, trimmed.to_owned(), now_epoch())
+        {
+            self.ai_pending = None;
+            self.status = Some("AI request rejected by full storage queue".into());
+        }
+        self.ui_dirty = true;
+        Ok(())
+    }
+
+    fn toggle_rule(&mut self) {
+        if self.storage.is_private() {
+            self.set_status("AI rules are disabled in private mode");
+            return;
+        }
+        let Some(rule) = self.active_rule.as_ref() else {
+            self.set_status("No rule for this host");
+            return;
+        };
+        let enabled = !rule.enabled;
+        let host = rule.domain.clone();
+        self.rule_action_seq = self.rule_action_seq.wrapping_add(1);
+        let seq = self.rule_action_seq;
+        if !self
+            .storage
+            .set_rule_enabled(seq, host, enabled, now_epoch())
+        {
+            self.set_status("Rule update rejected by full storage queue");
+        }
+    }
+
+    fn delete_rule(&mut self) {
+        if self.storage.is_private() {
+            self.set_status("AI rules are disabled in private mode");
+            return;
+        }
+        let Some(rule) = self.active_rule.as_ref() else {
+            self.set_status("No rule for this host");
+            return;
+        };
+        let host = rule.domain.clone();
+        self.rule_action_seq = self.rule_action_seq.wrapping_add(1);
+        let seq = self.rule_action_seq;
+        if !self.storage.delete_rule(seq, host) {
+            self.set_status("Rule deletion rejected by full storage queue");
+        }
+    }
+
+    fn clear_data(&mut self) {
+        let mut messages = Vec::new();
+        if self.storage.is_private() {
+            messages.push("history disabled in private mode".to_owned());
+        } else if self.storage.clear_history() {
+            messages.push("history clear requested".to_owned());
+        } else {
+            messages.push("history clear rejected".to_owned());
+        }
+        if cef::clear_cache() {
+            self.cache_clear_pending = true;
+            messages.push("cache clear started".to_owned());
+        } else if self.cache_clear_pending {
+            messages.push("cache clear already pending".to_owned());
+        } else {
+            messages.push("cache clear unavailable".to_owned());
+        }
+        self.set_status(messages.join("; "));
+    }
+
+    fn cycle_tab(&mut self, delta: i32) -> Result<(), String> {
+        let ids = self.tabs.ids();
+        if ids.len() < 2 {
+            return Ok(());
+        }
+        let Some(active) = self.tabs.active_id() else {
+            return Ok(());
+        };
+        let current = ids.iter().position(|id| *id == active).unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(ids.len() as i32) as usize;
+        self.activate_tab(ids[next])
+    }
+
+    fn on_popup(&mut self, url: &str) -> Result<(), String> {
+        if url == "about:blank" {
+            return self.open_tab(url);
+        }
+        let Some(target) = omnibox::normalize(url) else {
+            return Ok(());
+        };
+        self.open_tab(target.url())
+    }
+
     fn focus_address(&mut self) {
         if self.tabs.active_id().is_none()
             && let Err(error) = self.open_tab("about:blank")
@@ -522,6 +912,8 @@ impl Shell {
         } else {
             self.editor = Some(Editor::new(&tab.url));
         }
+        self.panel = Panel::None;
+        self.ai_editor = None;
         self.clear_hints();
         self.ui_dirty = true;
     }
@@ -558,6 +950,7 @@ impl Shell {
             }
             tab.loading = true;
         }
+        self.reset_rule_state();
         self.clear_editor();
         if self.started && self.current_epoch > 0 {
             if self.created.contains(&tag) && !self.closing.contains(&tag) {
@@ -733,6 +1126,67 @@ impl Shell {
         Ok(())
     }
 
+    fn ai_editor_key(
+        &mut self,
+        event: &KeyEvent,
+        named: Option<NamedKey>,
+        ctrl: bool,
+        alt: bool,
+    ) -> Result<(), String> {
+        if event.state != ElementState::Pressed {
+            return Ok(());
+        }
+        if named == Some(NamedKey::Enter) {
+            return self.submit_ai_prompt();
+        }
+        let mut edited = false;
+        let mut moved = false;
+        if let Some(editor) = self.ai_editor.as_mut() {
+            match named {
+                Some(NamedKey::Backspace) => {
+                    editor.backspace();
+                    edited = true;
+                }
+                Some(NamedKey::Delete) => {
+                    editor.delete();
+                    edited = true;
+                }
+                Some(NamedKey::ArrowLeft) => {
+                    editor.left();
+                    moved = true;
+                }
+                Some(NamedKey::ArrowRight) => {
+                    editor.right();
+                    moved = true;
+                }
+                Some(NamedKey::Home) => {
+                    editor.home();
+                    moved = true;
+                }
+                Some(NamedKey::End) => {
+                    editor.end();
+                    moved = true;
+                }
+                _ => {
+                    if !ctrl
+                        && !alt
+                        && let Some(text) = event.text.as_ref()
+                    {
+                        let printable = text.chars().any(|ch| !ch.is_control());
+                        editor.insert_text(text.as_str());
+                        if printable {
+                            edited = true;
+                        }
+                    }
+                }
+            }
+        }
+        if edited || moved {
+            self.ui_dirty = true;
+        }
+        Ok(())
+    }
+
     pub fn keyboard_input(&mut self, event: &KeyEvent) -> Result<(), String> {
         let pressed = event.state == ElementState::Pressed;
         let code = match event.physical_key {
@@ -745,9 +1199,26 @@ impl Shell {
         };
         let ctrl = self.modifiers & EVENTFLAG_CONTROL_DOWN != 0;
         let alt = self.modifiers & EVENTFLAG_ALT_DOWN != 0;
+        let shift = self.modifiers & EVENTFLAG_SHIFT_DOWN != 0;
         if pressed {
             if ctrl && let Some(code) = code {
                 match code {
+                    KeyCode::KeyC => {
+                        self.copy_focused();
+                        return Ok(());
+                    }
+                    KeyCode::KeyX => {
+                        self.cut_focused();
+                        return Ok(());
+                    }
+                    KeyCode::KeyV => {
+                        self.paste_focused();
+                        return Ok(());
+                    }
+                    KeyCode::KeyA => {
+                        self.select_all_focused();
+                        return Ok(());
+                    }
                     KeyCode::KeyL => {
                         self.focus_address();
                         return Ok(());
@@ -769,6 +1240,38 @@ impl Shell {
                         self.reload_active();
                         return Ok(());
                     }
+                    KeyCode::KeyJ => {
+                        self.toggle_panel(Panel::Downloads);
+                        return Ok(());
+                    }
+                    KeyCode::KeyG => {
+                        self.panel = Panel::Ai;
+                        self.focus_ai_prompt();
+                        return Ok(());
+                    }
+                    KeyCode::Tab => {
+                        return self.cycle_tab(if shift { -1 } else { 1 });
+                    }
+                    KeyCode::Delete if shift => {
+                        self.clear_data();
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            if alt
+                && !ctrl
+                && let Some(code) = code
+            {
+                match code {
+                    KeyCode::ArrowLeft => {
+                        self.back_active();
+                        return Ok(());
+                    }
+                    KeyCode::ArrowRight => {
+                        self.forward_active();
+                        return Ok(());
+                    }
                     _ => {}
                 }
             }
@@ -779,6 +1282,9 @@ impl Shell {
             if named == Some(NamedKey::Escape) {
                 if self.editor.is_some() {
                     self.cancel_editor();
+                } else if self.ai_editor.is_some() {
+                    self.ai_editor = None;
+                    self.ui_dirty = true;
                 } else if !self.hints.is_empty() {
                     self.clear_hints();
                 } else {
@@ -789,6 +1295,9 @@ impl Shell {
         }
         if self.editor.is_some() {
             return self.editor_key(event, named, ctrl, alt);
+        }
+        if self.ai_editor.is_some() {
+            return self.ai_editor_key(event, named, ctrl, alt);
         }
         let tag = self.active_forward_tag();
         if pressed {
@@ -826,6 +1335,11 @@ impl Shell {
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Hit {
+        if self.panel != Panel::None
+            && let Some(hit) = ui::panel_hit_test(self.width, self.panel, x, y)
+        {
+            return hit;
+        }
         ui::hit_test(
             self.width,
             self.height,
@@ -903,7 +1417,47 @@ impl Shell {
                         }
                         return Ok(());
                     }
-                    Hit::Page | Hit::None => {}
+                    Hit::Downloads => {
+                        self.toggle_panel(Panel::Downloads);
+                        return Ok(());
+                    }
+                    Hit::AiPanel => {
+                        self.toggle_panel(Panel::Ai);
+                        return Ok(());
+                    }
+                    Hit::ClearData => {
+                        self.clear_data();
+                        return Ok(());
+                    }
+                    Hit::PanelClose => {
+                        self.panel = Panel::None;
+                        self.ai_editor = None;
+                        self.ui_dirty = true;
+                        return Ok(());
+                    }
+                    Hit::AiPrompt => {
+                        self.focus_ai_prompt();
+                        return Ok(());
+                    }
+                    Hit::AiGenerate => {
+                        return self.submit_ai_prompt();
+                    }
+                    Hit::RuleToggle => {
+                        self.toggle_rule();
+                        return Ok(());
+                    }
+                    Hit::RuleDelete => {
+                        self.delete_rule();
+                        return Ok(());
+                    }
+                    Hit::Page | Hit::None => {
+                        if hit == Hit::Page && self.panel != Panel::None {
+                            self.panel = Panel::None;
+                            self.ai_editor = None;
+                            self.ui_dirty = true;
+                            return Ok(());
+                        }
+                    }
                 }
             }
             if hit == Hit::Page
@@ -1003,6 +1557,184 @@ impl Shell {
                     }
                     Err(error) => tracing::warn!(%error, "bookmark failed"),
                 },
+                StorageEvent::Rule {
+                    seq,
+                    tab,
+                    host,
+                    result,
+                } => {
+                    if seq != self.rule_seq
+                        || self.tabs.active_id() != Some(tab)
+                        || self.host_for_tab(tab).as_deref() != Some(host.as_str())
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(rule) => {
+                            let enabled = rule.as_ref().is_some_and(|rule| rule.enabled);
+                            self.active_rule = rule;
+                            match self.active_rule.as_ref() {
+                                Some(rule) if enabled => self.inject_rule(rule),
+                                _ => self.remove_rule_injection(),
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "site rule lookup failed");
+                            self.active_rule = None;
+                        }
+                    }
+                    self.ui_dirty = true;
+                }
+                StorageEvent::RuleGenerated { seq, result } => {
+                    let matches = self
+                        .ai_pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.seq == seq);
+                    if !matches {
+                        continue;
+                    }
+                    let pending = self.ai_pending.take();
+                    match result {
+                        Ok(rule) => {
+                            let active = pending.as_ref().is_some_and(|pending| {
+                                self.tabs.active_id() == Some(pending.tab)
+                                    && pending.host == rule.domain
+                            });
+                            let enabled = rule.enabled;
+                            let domain = rule.domain.clone();
+                            let summary = if rule.css.is_empty() && rule.js.is_empty() {
+                                format!("AI returned no styling for {domain}")
+                            } else {
+                                format!(
+                                    "AI rule saved for {domain} ({} CSS bytes, {} JS bytes)",
+                                    rule.css.len(),
+                                    rule.js.len()
+                                )
+                            };
+                            if active {
+                                self.active_rule = Some(rule);
+                                if enabled {
+                                    if let Some(rule) = self.active_rule.as_ref() {
+                                        self.inject_rule(rule);
+                                    }
+                                } else {
+                                    self.remove_rule_injection();
+                                }
+                            }
+                            self.set_status(summary);
+                        }
+                        Err(error) => {
+                            self.set_status(format!("AI rule failed: {error}"));
+                        }
+                    }
+                    self.ui_dirty = true;
+                }
+                StorageEvent::RuleEnabled {
+                    seq,
+                    host,
+                    enabled,
+                    result,
+                } => {
+                    if seq != self.rule_action_seq {
+                        continue;
+                    }
+                    match result {
+                        Ok(true) => {
+                            if let Some(rule) = self.active_rule.as_mut()
+                                && rule.domain == host
+                            {
+                                rule.enabled = enabled;
+                                let current = rule.clone();
+                                if enabled {
+                                    self.inject_rule(&current);
+                                } else {
+                                    self.remove_rule_injection();
+                                }
+                                self.set_status(format!(
+                                    "Rule for {host} {}",
+                                    if enabled { "enabled" } else { "disabled" }
+                                ));
+                            }
+                        }
+                        Ok(false) => {
+                            self.set_status(format!("No rule for {host}"));
+                            self.active_rule = None;
+                        }
+                        Err(error) => self.set_status(format!("Rule update failed: {error}")),
+                    }
+                    self.ui_dirty = true;
+                }
+                StorageEvent::RuleDeleted { seq, host, result } => {
+                    if seq != self.rule_action_seq {
+                        continue;
+                    }
+                    match result {
+                        Ok(true) => {
+                            if self
+                                .active_rule
+                                .as_ref()
+                                .is_some_and(|rule| rule.domain == host)
+                            {
+                                self.active_rule = None;
+                            }
+                            self.remove_rule_injection();
+                            self.set_status(format!("Rule for {host} deleted"));
+                        }
+                        Ok(false) => {
+                            self.active_rule = None;
+                            self.set_status(format!("No rule for {host}"));
+                        }
+                        Err(error) => self.set_status(format!("Rule deletion failed: {error}")),
+                    }
+                    self.ui_dirty = true;
+                }
+                StorageEvent::HistoryCleared { result } => match result {
+                    Ok(count) => {
+                        self.set_status(format!("History cleared ({count} pages)"));
+                        let ids = self.tabs.ids();
+                        for tag in ids {
+                            if let Some(tab) = self.tabs.get_mut(tag) {
+                                tab.page_id = None;
+                                tab.bookmarked = false;
+                                tab.last_recorded_url = None;
+                            }
+                        }
+                        self.active_rule = None;
+                        self.remove_rule_injection();
+                    }
+                    Err(error) => self.set_status(format!("History clear failed: {error}")),
+                },
+            }
+        }
+        self.poll_clipboard();
+    }
+
+    fn poll_clipboard(&mut self) {
+        for event in self.clipboard.poll(8) {
+            match event {
+                ClipboardEvent::Fetched(text) => {
+                    let Some(target) = self.paste_target.take() else {
+                        continue;
+                    };
+                    let Some(text) = text else {
+                        self.set_status("Clipboard unavailable or empty");
+                        continue;
+                    };
+                    match target {
+                        PasteTarget::Address => {
+                            if let Some(editor) = self.editor.as_mut() {
+                                editor.insert_text(&text);
+                                self.on_editor_changed();
+                            }
+                        }
+                        PasteTarget::AiPrompt => {
+                            if let Some(editor) = self.ai_editor.as_mut() {
+                                editor.insert_text(&text);
+                                self.ui_dirty = true;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1111,6 +1843,9 @@ impl Shell {
                 tracing::warn!("history request rejected by full storage queue");
             }
         }
+        if !loading {
+            self.request_rule_for_active();
+        }
         self.ui_dirty = true;
     }
 
@@ -1138,6 +1873,62 @@ impl Shell {
                     if self.tabs.active_id() == Some(tag) {
                         self.paints_accepted = self.paints_accepted.saturating_add(1);
                     }
+                }
+                BridgeEvent::Popup { tag: _, url } => {
+                    if let Err(error) = self.on_popup(&url)
+                        && failure.is_none()
+                    {
+                        failure = Some(error);
+                    }
+                }
+                BridgeEvent::Download {
+                    tag: _,
+                    id,
+                    state,
+                    total,
+                    received,
+                    path,
+                } => {
+                    let state = state.clamp(0, 2) as u8;
+                    if let Some(download) =
+                        self.downloads.iter_mut().find(|download| download.id == id)
+                    {
+                        download.state = state;
+                        download.total = total;
+                        download.received = received;
+                        if !path.is_empty() {
+                            download.path = path;
+                        }
+                    } else {
+                        self.downloads.push(DownloadStatus {
+                            id,
+                            path,
+                            state,
+                            total,
+                            received,
+                        });
+                        if self.downloads.len() > 64 {
+                            let excess = self.downloads.len() - 64;
+                            self.downloads.drain(..excess);
+                        }
+                    }
+                    if state == 1
+                        && let Some(download) =
+                            self.downloads.iter().find(|download| download.id == id)
+                    {
+                        let name = std::path::Path::new(&download.path)
+                            .file_name()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or(&download.path)
+                            .to_owned();
+                        self.status = Some(format!("Download complete: {name}"));
+                    }
+                    self.ui_dirty = true;
+                }
+                BridgeEvent::CacheCleared => {
+                    self.cache_clear_pending = false;
+                    self.status = Some("Browser cache cleared".into());
+                    self.ui_dirty = true;
                 }
                 BridgeEvent::Failed { tag, message } => {
                     if failure.is_none() {
@@ -1189,5 +1980,41 @@ impl Shell {
             "Browser smoke passed: {target} loaded, paints {}, leases completed {completed}, unused {unused}, quarantined {quarantined}.",
             self.paints_accepted
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_injection_escapes_css_and_js() {
+        let rule = SiteRule {
+            domain: "example.test".into(),
+            css: "body::after{content:\"</style>\"}".into(),
+            js: "window.x = `a\\nb`;\n</script>".into(),
+            enabled: true,
+            updated_at: 1,
+        };
+        let script = rule_injection_js(&rule);
+        assert!(script.contains("ioncore-rule-style"));
+        assert!(script.contains("ioncore-rule-script"));
+        assert!(script.contains("\\\""));
+        assert!(script.contains("\\n"));
+        assert!(!script.contains("</script>\n"));
+        assert_eq!(js_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn url_host_normalizes_case_and_trailing_dot() {
+        assert_eq!(
+            url_host("https://Docs.Example.Test.:8443/path"),
+            Some("docs.example.test".to_owned())
+        );
+        assert_eq!(url_host("about:blank"), None);
+        assert_eq!(
+            url_host("https://example.test"),
+            Some("example.test".into())
+        );
     }
 }

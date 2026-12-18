@@ -466,6 +466,18 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => self.begin_close(event_loop),
+            WindowEvent::DroppedFile(path) => {
+                #[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.open_dropped_file(&path);
+                }
+                #[cfg(not(all(
+                    feature = "cef-shell",
+                    target_os = "linux",
+                    target_arch = "x86_64"
+                )))]
+                let _ = path;
+            }
             WindowEvent::Resized(size) => {
                 self.pending_extent = Some(Extent {
                     width: size.width,
@@ -670,6 +682,10 @@ impl ApplicationHandler for App {
                 .and_then(|worker| worker.events.try_recv().ok());
             match event {
                 Some(Event::Presented { extent, generation }) => {
+                    #[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]
+                    if let Some(shell) = self.shell.as_mut() {
+                        shell.note_presented();
+                    }
                     self.presented(event_loop, extent, generation)
                 }
                 Some(Event::Failed(error)) => {

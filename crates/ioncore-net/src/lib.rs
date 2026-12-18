@@ -10,6 +10,7 @@ use hickory_resolver::{
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::{
@@ -188,19 +189,65 @@ impl DohResolver {
     }
 
     pub async fn lookup(&self, name: &str) -> Result<Vec<IpAddr>, NetError> {
+        STATS.queries.fetch_add(1, Ordering::Relaxed);
         if let Ok(ip) = name.parse::<IpAddr>() {
+            STATS.answers.fetch_add(1, Ordering::Relaxed);
             return Ok(vec![ip]);
         }
-        let name = absolute_name(name)?;
+        let name = match absolute_name(name) {
+            Ok(name) => name,
+            Err(error) => {
+                STATS.failures.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
         let _permit = self.permits.try_acquire().map_err(|_| NetError::Busy)?;
-        let answer = tokio::time::timeout(LOOKUP_TIMEOUT, self.inner.lookup_ip(name.as_str()))
-            .await
-            .map_err(|_| NetError::Timeout)??;
+        let answer =
+            match tokio::time::timeout(LOOKUP_TIMEOUT, self.inner.lookup_ip(name.as_str())).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    STATS.failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(NetError::Timeout);
+                }
+            }
+            .inspect_err(|_| {
+                STATS.failures.fetch_add(1, Ordering::Relaxed);
+            })?;
         let addresses: Vec<_> = answer.iter().collect();
         if addresses.is_empty() {
+            STATS.failures.fetch_add(1, Ordering::Relaxed);
             return Err(NetError::NoAddresses);
         }
+        STATS.answers.fetch_add(1, Ordering::Relaxed);
         Ok(addresses)
+    }
+}
+
+/// Process-global DoH resolver counters for the diagnostics overlay.
+pub struct DohStats {
+    pub queries: u64,
+    pub answers: u64,
+    pub failures: u64,
+}
+
+static STATS: Stats = Stats {
+    queries: AtomicU64::new(0),
+    answers: AtomicU64::new(0),
+    failures: AtomicU64::new(0),
+};
+
+struct Stats {
+    queries: AtomicU64,
+    answers: AtomicU64,
+    failures: AtomicU64,
+}
+
+/// Snapshots the DoH resolver counters (queries, answered, failed).
+pub fn doh_stats() -> DohStats {
+    DohStats {
+        queries: STATS.queries.load(Ordering::Relaxed),
+        answers: STATS.answers.load(Ordering::Relaxed),
+        failures: STATS.failures.load(Ordering::Relaxed),
     }
 }
 

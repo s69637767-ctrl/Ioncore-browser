@@ -98,7 +98,7 @@ pub struct SessionTab {
     pub active: bool,
 }
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const MAX_SESSION_TABS: usize = 64;
 const MAX_RULE_BYTES: usize = 256 * 1024;
 
@@ -269,6 +269,13 @@ impl Database {
             )?;
             version = 6;
         }
+        if version < 7 {
+            tx.execute_batch(
+                "CREATE TABLE session_flag(id INTEGER PRIMARY KEY CHECK(id=1), active INTEGER NOT NULL);
+                 INSERT OR IGNORE INTO session_flag(id,active) VALUES(1,0);",
+            )?;
+            version = 7;
+        }
         if version != SCHEMA_VERSION {
             return Err(StorageError::Schema);
         }
@@ -416,6 +423,53 @@ impl Database {
                     .execute("DELETE FROM ai_settings WHERE key=?1", params![key])?;
             }
         }
+        Ok(())
+    }
+
+    fn set_session_flag(&self, active: bool) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO session_flag(id,active) VALUES(1,?1)
+             ON CONFLICT(id) DO UPDATE SET active=excluded.active",
+            params![i64::from(active)],
+        )?;
+        Ok(())
+    }
+
+    fn session_flag(&self) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_row("SELECT active FROM session_flag WHERE id=1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|value| value != 0)?)
+    }
+
+    fn import_bookmark(&self, url: &str, label: &str, at: i64) -> Result<()> {
+        if url.len() > 2048 || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(StorageError::Invalid("bookmark URL must be http(s)"));
+        }
+        let label = label.trim();
+        let label = if label.is_empty() { url } else { label };
+        if label.len() > 512 {
+            return Err(StorageError::Invalid("bookmark label too long"));
+        }
+        let title = url.split("//").nth(1).unwrap_or(url);
+        let title = title.split('/').next().unwrap_or(url);
+        self.connection.execute(
+            "INSERT INTO pages(url,title,body) VALUES(?1,?2,'')
+             ON CONFLICT(url) DO NOTHING",
+            params![url, title],
+        )?;
+        let id: i64 = self.connection.query_row(
+            "SELECT id FROM pages WHERE url=?1",
+            params![url],
+            |row| row.get(0),
+        )?;
+        self.connection.execute(
+            "INSERT INTO bookmarks(page_id,label,created_at) VALUES(?1,?2,?3)
+             ON CONFLICT(page_id) DO UPDATE SET label=excluded.label",
+            params![id, label, at],
+        )?;
         Ok(())
     }
 
@@ -825,6 +879,16 @@ impl Storage {
     }
     pub async fn ai_settings(&self) -> Result<Vec<(String, String)>> {
         self.call(|db| db.ai_settings()).await
+    }
+    pub async fn set_session_flag(&self, active: bool) -> Result<()> {
+        self.call(move |db| db.set_session_flag(active)).await
+    }
+    pub async fn session_flag(&self) -> Result<bool> {
+        self.call(|db| db.session_flag()).await
+    }
+    pub async fn import_bookmark(&self, url: String, label: String, at: i64) -> Result<()> {
+        self.call(move |db| db.import_bookmark(&url, &label, at))
+            .await
     }
     /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
     /// reported; checkpointing never silently claims a fully flushed database.

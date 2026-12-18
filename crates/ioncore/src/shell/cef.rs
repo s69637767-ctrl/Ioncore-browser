@@ -39,6 +39,7 @@ type OnAudioState = extern "C" fn(u64, c_int);
 type OnFullscreen = extern "C" fn(u64, c_int);
 type OnResult = extern "C" fn(u64, c_int);
 type OnPageText = extern "C" fn(u64, *const c_char);
+type OnStatus = extern "C" fn(u64, *const c_char);
 
 #[repr(C)]
 struct Callbacks {
@@ -67,6 +68,7 @@ struct Callbacks {
     on_pdf_result: OnResult,
     on_site_cleared: OnResult,
     on_page_text: OnPageText,
+    on_status: OnStatus,
 }
 
 unsafe extern "C" {
@@ -246,6 +248,10 @@ pub enum BridgeEvent {
         tag: u64,
         text: String,
     },
+    Status {
+        tag: u64,
+        text: String,
+    },
     Failed {
         tag: u64,
         message: String,
@@ -291,6 +297,7 @@ static CALLBACKS: Callbacks = Callbacks {
     on_pdf_result,
     on_site_cleared,
     on_page_text,
+    on_status,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -553,6 +560,19 @@ extern "C" fn on_page_text(tag: u64, text: *const c_char) {
             .to_owned()
     };
     push_event(BridgeEvent::PageText { tag, text });
+}
+
+extern "C" fn on_status(tag: u64, text: *const c_char) {
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        // SAFETY: CEF passes a live NUL-terminated string for this callback.
+        unsafe { CStr::from_ptr(text) }
+            .to_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    push_event(BridgeEvent::Status { tag, text });
 }
 
 extern "C" fn on_find_result(tag: u64, count: c_int, active: c_int, _final: c_int) {

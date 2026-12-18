@@ -289,6 +289,84 @@ pub struct Overlays {
     pub dialog: bool,
     pub find: bool,
     pub context: Option<(f32, f32, usize)>,
+    pub crash_banner: bool,
+}
+
+/// Crash recovery banner geometry.
+fn crash_banner_rect(window_width: f32) -> Rect {
+    let width = 420.0f32.min((window_width - 32.0).max(280.0));
+    Rect {
+        x: (window_width - width) / 2.0,
+        y: CHROME_HEIGHT + 8.0,
+        width,
+        height: 44.0,
+    }
+}
+
+fn crash_yes_rect(banner: Rect) -> Rect {
+    Rect {
+        x: banner.x + banner.width - 168.0,
+        y: banner.y + 10.0,
+        width: 76.0,
+        height: 24.0,
+    }
+}
+
+fn crash_no_rect(banner: Rect) -> Rect {
+    Rect {
+        x: banner.x + banner.width - 86.0,
+        y: banner.y + 10.0,
+        width: 76.0,
+        height: 24.0,
+    }
+}
+
+/// Live engine diagnostics shown by the Ctrl+Shift+M overlay.
+#[derive(Debug, Clone, Copy)]
+pub struct DiagView {
+    pub fps: f64,
+    pub frame_ms: f64,
+    pub completed: u64,
+    pub unused: u64,
+    pub quarantined: u64,
+    pub doh_queries: u64,
+    pub doh_answers: u64,
+    pub doh_failures: u64,
+    pub blocked: u32,
+}
+
+impl DiagView {
+    fn lines(&self) -> [String; 6] {
+        [
+            format!("fps {:.1}  frame {:.1} ms", self.fps, self.frame_ms),
+            format!(
+                "leases ok {} unused {} quarantine {}",
+                self.completed, self.unused, self.quarantined
+            ),
+            format!(
+                "DoH queries {} ok {} fail {}",
+                self.doh_queries, self.doh_answers, self.doh_failures
+            ),
+            format!("tracker requests blocked {}", self.blocked),
+            String::new(),
+            String::new(),
+        ]
+    }
+}
+
+/// Hit-test for the crash recovery banner.
+fn crash_hit_test(window_width: f32, x: f32, y: f32) -> Option<Hit> {
+    let banner = crash_banner_rect(window_width);
+    if !banner.contains(x, y) {
+        return None;
+    }
+    if crash_yes_rect(banner).contains(x, y) {
+        return Some(Hit::RestoreSession);
+    }
+    if crash_no_rect(banner).contains(x, y) {
+        return Some(Hit::DismissRestore);
+    }
+    Some(Hit::None)
 }
 
 pub fn overlay_hit_test(
@@ -303,7 +381,11 @@ pub fn overlay_hit_test(
         dialog: has_dialog,
         find: has_find,
         context: has_context,
+        crash_banner: has_crash,
     } = overlays;
+    if has_crash && let Some(hit) = crash_hit_test(window_width, x, y) {
+        return Some(hit);
+    }
     if let Some((menu_x, menu_y, count)) = has_context {
         let menu = context_menu_rect(window_width, window_height, menu_x, menu_y, count);
         if menu.contains(x, y) {
@@ -520,6 +602,10 @@ pub enum Hit {
     ContextItem(usize),
     HistoryRow(usize),
     BookmarkRow(usize),
+    BookmarkExport,
+    BookmarkImport,
+    RestoreSession,
+    DismissRestore,
     DownloadOpen(usize),
 }
 
@@ -608,6 +694,23 @@ pub fn panel_hit_test(window_width: f32, panel: Panel, x: f32, y: f32) -> Option
     }
     if panel_close_rect(rect).contains(x, y) {
         return Some(Hit::PanelClose);
+    }
+    if panel == Panel::Bookmarks && y < rect.y + PANEL_HEADER_HEIGHT {
+        for (index, width) in [(0usize, 74.0f32), (1, 74.0)] {
+            let button = Rect {
+                x: rect.x + rect.width - 130.0 + index as f32 * 78.0,
+                y: rect.y + 2.0,
+                width,
+                height: PANEL_HEADER_HEIGHT - 4.0,
+            };
+            if button.contains(x, y) {
+                return Some(if index == 0 {
+                    Hit::BookmarkExport
+                } else {
+                    Hit::BookmarkImport
+                });
+            }
+        }
     }
     let header_bottom = rect.y + PANEL_HEADER_HEIGHT;
     let rows = match panel {
@@ -807,6 +910,9 @@ pub struct UiState<'a> {
     pub context_pos: (f32, f32),
     pub fullscreen: bool,
     pub page_ai: Option<PageAiView<'a>>,
+    pub hover_url: Option<&'a str>,
+    pub crash_banner: bool,
+    pub diag: Option<DiagView>,
 }
 
 /// View model for the right-docked page AI panel.
@@ -1197,6 +1303,81 @@ pub fn build(
                 TEXT_DIM,
             );
         }
+        if state.crash_banner {
+            let banner = crash_banner_rect(width);
+            painter.rect(banner, BG_HINT_SELECTED, 0.96);
+            painter.text(
+                banner.x + 10.0,
+                banner.y,
+                20.0,
+                "Previous session was not closed",
+                12.0,
+                TEXT,
+            );
+            painter.text(
+                banner.x + 10.0,
+                banner.y + 20.0,
+                20.0,
+                "Restore last session?",
+                12.0,
+                TEXT_DIM,
+            );
+            for (rect, label, hit_value) in [
+                (crash_yes_rect(banner), "Restore", ACCENT),
+                (crash_no_rect(banner), "Dismiss", BG_ADDRESS),
+            ] {
+                painter.rect(rect, hit_value, 1.0);
+                painter.text(rect.x + 8.0, rect.y, rect.height, label, 12.0, TEXT);
+            }
+        }
+        if let Some(url) = state.hover_url
+            && !url.is_empty()
+        {
+            let plaque_width = (painter.measure(url, 12.0) + 16.0).min(width - 16.0);
+            let plaque = Rect {
+                x: 8.0,
+                y: height - 28.0,
+                width: plaque_width,
+                height: 22.0,
+            };
+            painter.rect(plaque, BG_ADDRESS, 0.9);
+            let visible = painter.elide(url, 12.0, (plaque.width - 12.0).max(0.0));
+            painter.text(
+                plaque.x + 6.0,
+                plaque.y,
+                plaque.height,
+                &visible,
+                12.0,
+                TEXT_DIM,
+            );
+        }
+        if let Some(diag) = state.diag {
+            let panel = Rect {
+                x: width - 300.0,
+                y: height - 120.0,
+                width: 292.0,
+                height: 112.0,
+            };
+            painter.rect(panel, BG_HINT_SELECTED, 0.94);
+            painter.text(
+                panel.x + 8.0,
+                panel.y,
+                18.0,
+                "Engine diagnostics",
+                12.0,
+                TEXT,
+            );
+            for (index, line) in diag.lines().iter().take(4).enumerate() {
+                painter.text(
+                    panel.x + 8.0,
+                    panel.y + 20.0 + index as f32 * 20.0,
+                    18.0,
+                    line,
+                    11.0,
+                    TEXT_DIM,
+                );
+            }
+        }
         if state.panel == Panel::PageAi
             && let Some(view) = state.page_ai.as_ref()
         {
@@ -1330,6 +1511,18 @@ pub fn build(
             );
             let close = panel_close_rect(panel);
             painter.text(close.x + 4.0, close.y, close.height, "×", 13.0, TEXT_DIM);
+            if state.panel == Panel::Bookmarks {
+                for (index, label) in ["Export", "Import"].iter().enumerate() {
+                    let button = Rect {
+                        x: panel.x + panel.width - 130.0 + index as f32 * 78.0,
+                        y: panel.y + 2.0,
+                        width: 74.0,
+                        height: PANEL_HEADER_HEIGHT - 4.0,
+                    };
+                    painter.rect(button, BG_ADDRESS, 1.0);
+                    painter.text(button.x + 10.0, button.y, button.height, label, 11.0, TEXT);
+                }
+            }
             match state.panel {
                 Panel::Downloads => {
                     if state.downloads.is_empty() {
@@ -1740,6 +1933,7 @@ mod tests {
                     dialog: true,
                     find: false,
                     context: None,
+                    crash_banner: false,
                 },
                 200.0,
                 CHROME_HEIGHT + 20.0
@@ -1757,6 +1951,7 @@ mod tests {
                     dialog: false,
                     find: false,
                     context: None,
+                    crash_banner: false,
                 },
                 accept.x + 4.0,
                 accept.y + 4.0
@@ -1772,6 +1967,7 @@ mod tests {
                     dialog: false,
                     find: false,
                     context: None,
+                    crash_banner: false,
                 },
                 deny.x + 4.0,
                 deny.y + 4.0
@@ -1789,6 +1985,7 @@ mod tests {
                     dialog: true,
                     find: false,
                     context: None,
+                    crash_banner: false,
                 },
                 accept.x + 4.0,
                 accept.y + 4.0
@@ -1804,6 +2001,7 @@ mod tests {
                     dialog: true,
                     find: false,
                     context: None,
+                    crash_banner: false,
                 },
                 cancel.x + 4.0,
                 cancel.y + 4.0
@@ -1821,6 +2019,7 @@ mod tests {
                     dialog: false,
                     find: true,
                     context: None,
+                    crash_banner: false,
                 },
                 close.x + 4.0,
                 close.y + 4.0
@@ -1858,6 +2057,9 @@ mod tests {
             context_pos: (0.0, 0.0),
             fullscreen: false,
             page_ai: None,
+            hover_url: None,
+            crash_banner: false,
+            diag: None,
         };
         let scene = build(1000.0, 700.0, &atlas, &state);
         let expected_top = 1.0 - 2.0 * CHROME_HEIGHT / 700.0;
@@ -1961,5 +2163,33 @@ mod tests {
             total: 2,
             received: 1,
         };
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+
+    #[test]
+    fn diag_view_formats_metrics() {
+        let view = DiagView {
+            fps: 59.97,
+            frame_ms: 16.7,
+            completed: 120,
+            unused: 3,
+            quarantined: 1,
+            doh_queries: 42,
+            doh_answers: 40,
+            doh_failures: 2,
+            blocked: 17,
+        };
+        let lines = view.lines();
+        assert!(lines[0].contains("fps 60.0"));
+        assert!(lines[0].contains("frame 16.7 ms"));
+        assert!(lines[1].contains("ok 120"));
+        assert!(lines[1].contains("quarantine 1"));
+        assert!(lines[2].contains("DoH queries 42"));
+        assert!(lines[2].contains("fail 2"));
+        assert!(lines[3].contains("blocked 17"));
     }
 }

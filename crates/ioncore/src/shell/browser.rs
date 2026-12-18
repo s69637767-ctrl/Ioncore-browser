@@ -2,10 +2,10 @@
 //! input routing, render-worker paint commands and history/hints storage.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, mpsc::SyncSender, mpsc::TrySendError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ioncore_render::{compositor::UiAssets, worker::Command};
@@ -449,6 +449,12 @@ pub struct Shell {
     fullscreen_request: Option<bool>,
     page_ai: Option<PageAiPanel>,
     page_ai_seq: u64,
+    hover_url: Option<String>,
+    crash_banner: bool,
+    diag: bool,
+    present_times: VecDeque<Instant>,
+    present_gap_ms: f64,
+    bookmark_seq: u64,
 }
 
 impl Shell {
@@ -470,6 +476,8 @@ impl Shell {
             super::filter::replace_allow(Vec::new());
         } else {
             storage.load_filter_allow();
+            storage.load_session_flag();
+            storage.set_session_flag(true);
         }
         let clipboard = ClipboardService::spawn();
         let mut tabs = Tabs::new();
@@ -535,6 +543,12 @@ impl Shell {
             fullscreen_request: None,
             page_ai: None,
             page_ai_seq: 0,
+            hover_url: None,
+            crash_banner: false,
+            diag: false,
+            present_times: VecDeque::new(),
+            present_gap_ms: 0.0,
+            bookmark_seq: 0,
         })
     }
 
@@ -649,6 +663,9 @@ impl Shell {
                     .as_ref()
                     .map_or((0.0, 0.0), |menu| (menu.x, menu.y)),
                 fullscreen: self.fullscreen,
+                hover_url: self.hover_url.as_deref(),
+                crash_banner: self.crash_banner,
+                diag: self.diag.then(|| self.diag_view()),
                 page_ai: self.page_ai.as_ref().map(|panel| ui::PageAiView {
                     mode: panel.mode,
                     editing: Some((panel.question.text.as_str(), panel.question.cursor)),
@@ -968,6 +985,151 @@ impl Shell {
         }
         self.ui_dirty = edited;
         Ok(())
+    }
+
+    /// Counts a presented GPU frame for the diagnostics overlay.
+    pub fn note_presented(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.present_times.back() {
+            let gap = now.duration_since(*last).as_secs_f64() * 1000.0;
+            if gap < 5_000.0 {
+                let count = self.present_times.len().max(1) as f64;
+                self.present_gap_ms = (self.present_gap_ms * (count - 1.0) + gap) / count;
+            } else {
+                self.present_gap_ms = gap;
+            }
+        }
+        self.present_times.push_back(now);
+        while self.present_times.len() > 120 {
+            self.present_times.pop_front();
+        }
+    }
+
+    pub fn toggle_diagnostics(&mut self) {
+        self.diag = !self.diag;
+        self.ui_dirty = true;
+    }
+
+    fn diag_view(&self) -> ui::DiagView {
+        let window_ms = self
+            .present_times
+            .back()
+            .zip(self.present_times.front())
+            .map_or(0.0, |(last, first)| {
+                last.duration_since(*first).as_secs_f64() * 1000.0 + self.present_gap_ms
+            });
+        let frames = self.present_times.len().max(1) as f64;
+        let fps = if window_ms > 1.0 {
+            (frames - 1.0) * 1000.0 / window_ms
+        } else {
+            0.0
+        };
+        let (completed, unused, quarantined) = cef::counts();
+        let stats = ioncore_net::doh_stats();
+        let blocked = self
+            .tabs
+            .active()
+            .map(|tab| tab.blocked)
+            .unwrap_or_default();
+        ui::DiagView {
+            fps,
+            frame_ms: self.present_gap_ms,
+            completed,
+            unused,
+            quarantined,
+            doh_queries: stats.queries,
+            doh_answers: stats.answers,
+            doh_failures: stats.failures,
+            blocked,
+        }
+    }
+
+    fn dismiss_crash_banner(&mut self, restore: bool) {
+        self.crash_banner = false;
+        if restore {
+            self.session_restored = false;
+            self.restore_session();
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn prepare_exit(&mut self) {
+        self.storage.set_session_flag(false);
+    }
+
+    fn export_bookmarks(&mut self) {
+        let rows: Vec<(String, String)> = self
+            .bookmark_rows
+            .iter()
+            .map(|row| (row.url.clone(), row.title.clone()))
+            .collect();
+        if rows.is_empty() {
+            self.set_status("No bookmarks to export");
+            return;
+        }
+        let html = super::bookmarks_html::export_netscape(&rows);
+        let path = downloads_directory().join("ioncore-bookmarks.html");
+        match std::fs::write(&path, html) {
+            Ok(()) => self.set_status(format!("Bookmarks exported: {}", path.display())),
+            Err(error) => self.set_status(format!("Export failed: {error}")),
+        }
+    }
+
+    fn import_bookmarks(&mut self) {
+        let path = downloads_directory().join("ioncore-bookmarks.html");
+        match std::fs::read_to_string(&path) {
+            Ok(html) => {
+                let items = super::bookmarks_html::parse_netscape(&html);
+                if items.is_empty() {
+                    self.set_status("No bookmarks found in import file");
+                    return;
+                }
+                self.bookmark_seq = self.bookmark_seq.wrapping_add(1);
+                let seq = self.bookmark_seq;
+                if self.storage.import_bookmarks(seq, items) {
+                    self.set_status("Importing bookmarks...");
+                } else {
+                    self.set_status("Bookmark import failed to start");
+                }
+            }
+            Err(error) => {
+                self.set_status(format!("Import failed: {}: {}", path.display(), error));
+            }
+        }
+    }
+
+    /// Opens a file or URL dropped onto the window in a new tab.
+    pub fn open_dropped_file(&mut self, path: &std::path::Path) {
+        let Some(text) = path.to_str() else {
+            self.set_status("Dropped path is not valid UTF-8");
+            return;
+        };
+        let url = if text.starts_with("http://") || text.starts_with("https://") {
+            text.to_owned()
+        } else {
+            let encoded = text
+                .bytes()
+                .map(|byte| {
+                    if byte.is_ascii_alphanumeric()
+                        || matches!(
+                            byte,
+                            b'/' | b'.' | b'-' | b'_' | b'~' | b' ' | b':' | b'@' | b'+' | b'='
+                        )
+                    {
+                        let ch = byte as char;
+                        ch.to_string()
+                    } else {
+                        format!("%{byte:02X}")
+                    }
+                })
+                .collect::<String>()
+                .replace(' ', "%20");
+            format!("file://{encoded}")
+        };
+        match self.open_tab(&url) {
+            Ok(()) => self.set_status(format!("Opened dropped: {url}")),
+            Err(error) => self.set_status(error),
+        }
     }
 
     fn close_context(&mut self) {
@@ -1443,7 +1605,11 @@ impl Shell {
     }
 
     fn restore_session(&mut self) {
-        if self.storage.is_private() || self.smoke_target.is_some() || self.session_restored {
+        if self.storage.is_private()
+            || self.smoke_target.is_some()
+            || self.session_restored
+            || self.crash_banner
+        {
             return;
         }
         self.session_restored = true;
@@ -2101,6 +2267,10 @@ impl Shell {
                         self.capture_active_png();
                         return Ok(());
                     }
+                    KeyCode::KeyM if shift => {
+                        self.toggle_diagnostics();
+                        return Ok(());
+                    }
                     KeyCode::KeyF => {
                         self.open_find();
                         return Ok(());
@@ -2295,6 +2465,7 @@ impl Shell {
                     .context
                     .as_ref()
                     .map(|menu| (menu.x, menu.y, menu.items.len())),
+                crash_banner: self.crash_banner,
             },
             x,
             y,
@@ -2492,6 +2663,22 @@ impl Shell {
                     }
                     Hit::PageAiSubmit => {
                         return self.submit_page_ai();
+                    }
+                    Hit::RestoreSession => {
+                        self.dismiss_crash_banner(true);
+                        return Ok(());
+                    }
+                    Hit::DismissRestore => {
+                        self.dismiss_crash_banner(false);
+                        return Ok(());
+                    }
+                    Hit::BookmarkExport => {
+                        self.export_bookmarks();
+                        return Ok(());
+                    }
+                    Hit::BookmarkImport => {
+                        self.import_bookmarks();
+                        return Ok(());
                     }
                     Hit::ContextItem(index) => {
                         return self.run_context_action(index);
@@ -2889,6 +3076,28 @@ impl Shell {
                             Err(error) => format!("AI error: {error}"),
                         };
                         self.ui_dirty = true;
+                    }
+                }
+                StorageEvent::SessionFlagLoaded { was_active } => {
+                    if was_active {
+                        self.crash_banner = true;
+                        self.ui_dirty = true;
+                    }
+                }
+                StorageEvent::SessionFlagSaved => {}
+                StorageEvent::BookmarksImported { seq, result } => {
+                    if seq == self.bookmark_seq {
+                        match result {
+                            Ok(count) => {
+                                self.set_status(format!("Imported {count} bookmarks"));
+                                if self.panel == Panel::Bookmarks {
+                                    self.refresh_lists();
+                                }
+                            }
+                            Err(error) => {
+                                self.set_status(format!("Import failed: {error}"));
+                            }
+                        }
                     }
                 }
                 StorageEvent::HistoryCleared { result } => match result {
@@ -3331,6 +3540,15 @@ impl Shell {
                     {
                         panel.page_text = Some(text);
                         self.ui_dirty = true;
+                    }
+                }
+                BridgeEvent::Status { tag, text } => {
+                    if self.tabs.active_id() == Some(tag) {
+                        let value = if text.is_empty() { None } else { Some(text) };
+                        if value != self.hover_url {
+                            self.hover_url = value;
+                            self.ui_dirty = true;
+                        }
                     }
                 }
                 BridgeEvent::FindResult { tag, count, active } => {

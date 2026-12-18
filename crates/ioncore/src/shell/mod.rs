@@ -10,6 +10,8 @@ pub mod storage;
 pub mod tabs;
 pub mod ui;
 
+pub mod bookmarks_html;
+
 #[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]
 pub mod browser;
 #[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]

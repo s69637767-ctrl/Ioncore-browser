@@ -440,6 +440,15 @@ class ShellDisplayHandler : public CefDisplayHandler {
     }
   }
 
+  void OnStatusMessage(CefRefPtr<CefBrowser> browser,
+                       const CefString& value) override {
+    (void)browser;
+    if (g_callbacks && g_callbacks->on_status) {
+      const std::string text = value.ToString();
+      g_callbacks->on_status(tag_, text.c_str());
+    }
+  }
+
   void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser,
                               bool fullscreen) override {
     if (g_callbacks && g_callbacks->on_fullscreen) {

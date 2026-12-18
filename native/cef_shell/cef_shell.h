@@ -75,6 +75,8 @@ typedef struct ioncore_cef_callbacks {
   void (*on_site_cleared)(uint64_t tag, int ok);
   // Main-frame text extracted for the AI side panel (may be empty).
   void (*on_page_text)(uint64_t tag, const char* text);
+  // Status message (hover target URL); empty string clears it.
+  void (*on_status)(uint64_t tag, const char* text);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that

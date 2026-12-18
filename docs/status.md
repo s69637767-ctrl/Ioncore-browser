@@ -487,3 +487,41 @@ in-memory cache-каталог (`ioncore-cef-private-PID`), ничего не п
 Ограничения этапа 9: ответ AI рендерится по словам без переноса строк,
 скриншот захватывает только текущий кадр страницы (без chrome), PDF/скачивание
 зависят от download-пайплайна CEF.
+
+## Этап 10 — превью ссылок, crash recovery, закладки, диагностика
+
+Этап 10 завершён. Превью ссылок: `CefDisplayHandler::OnStatusMessage` пробрасывает
+статусную строку (целевой URL при наведении) через `on_status`; оболочка рисует
+компактную плашку в левом нижнем углу страницы (пустая строка очищает).
+Drag-and-drop: `WindowEvent::DroppedFile` открывает локальный файл (file:// с
+percent-encoding) или http(s) URL в новой вкладке.
+
+Crash recovery: SQLite (схема v7, таблица `session_flag`) — флаг активной
+сессии ставится при старте вне `--private` и снимается при штатном выходе
+(`prepare_exit` перед закрытием CEF); если при старте обнаружен незакрытый
+флаг, автосession-restore блокируется и показывается баннер «Previous session
+was not closed / Restore last session?» с кнопками Restore (открывает
+сохранённые session_tabs) и Dismiss.
+
+Закладки: `shell::bookmarks_html` — генератор и толерантный парсер Netscape
+HTML (экранирование `&amp;/&lt;/&gt;/&quot;`, только http(s) ссылки, разбор
+`href` с апострофами и без кавычек); кнопки Export/Import в заголовке панели
+закладок; импорт идёт через storage-поток (`import_bookmark` — upsert страницы
+и закладки, до 2048 байт URL) с отчётом о количестве.
+
+Диагностика (`Ctrl+Shift+M`): оверлей композитора с fps/временем кадра
+(скользящее окно 120 presented-кадров), счётчиками lease (completed/unused/
+quarantined через `cef::counts`), статистикой DoH-резолвера (новые
+process-global атомики в `ioncore-net::DohResolver::lookup` — queries/answers/
+failures) и числом заблокированных трекеров активной вкладки.
+
+Проверки: fmt, clippy `-D warnings` (workspace и cef-shell) чисты; новые
+тесты: round-trip Netscape HTML (включая Firefox-стиль с папками и
+не-http пропуск), экранирование опасных меток, v7-миграция и round-trip
+флага сессии, импорт закладок с upsert и валидацией, форматирование
+`DiagView`; `cargo test --workspace` и cef-shell тесты проходят; аппаратный
+smoke и smoke из `--release` бандла пройдены.
+
+Ограничения этапа 10: импорт берёт файл `~/Downloads/ioncore-bookmarks.html`
+(без диалога выбора), DoH-счётчики видят только запросы, выполнявшиеся в
+процессе браузера, превью ссылок зависит от OnStatusMessage страницы.

@@ -487,3 +487,53 @@ async fn ai_settings_round_trip_v6() -> std::result::Result<(), Box<dyn std::err
     assert_eq!(reopened.ai_settings().await?.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn session_flag_round_trip_v7() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("browser.db");
+    let db = Storage::open(path.clone(), 2).await?;
+    assert!(!db.session_flag().await?);
+    db.set_session_flag(true).await?;
+    assert!(db.session_flag().await?);
+    drop(db);
+    let reopened = Storage::open(path, 2).await?;
+    assert!(reopened.session_flag().await?);
+    reopened.set_session_flag(false).await?;
+    assert!(!reopened.session_flag().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn import_bookmark_upserts_page_and_bookmark()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("browser.db");
+    let db = Storage::open(path.clone(), 2).await?;
+    db.import_bookmark("https://a.test/".into(), "A".into(), 5)
+        .await?;
+    db.import_bookmark("https://a.test/".into(), "A renamed".into(), 6)
+        .await?;
+    db.import_bookmark("https://b.test/".into(), String::new(), 7)
+        .await?;
+    assert!(matches!(
+        db.import_bookmark("ftp://bad.test/".into(), "x".into(), 8)
+            .await,
+        Err(StorageError::Invalid(_))
+    ));
+    assert!(matches!(
+        db.import_bookmark("notaurl".into(), "x".into(), 9).await,
+        Err(StorageError::Invalid(_))
+    ));
+    let rows = db.list_bookmarks(10).await?;
+    assert_eq!(rows.len(), 2);
+    let Some(renamed) = rows.iter().find(|row| row.url == "https://a.test/") else {
+        return Err("renamed row missing".into());
+    };
+    assert_eq!(renamed.title, "A renamed");
+    let Some(bookmark) = rows.iter().find(|row| row.url == "https://b.test/") else {
+        return Err("b row missing".into());
+    };
+    assert_eq!(bookmark.title, "https://b.test/");
+    Ok(())
+}

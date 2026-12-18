@@ -250,6 +250,18 @@ impl Profile {
         self.history()?.ai_settings().await
     }
 
+    pub async fn set_session_flag(&self, active: bool) -> StorageResult<()> {
+        self.history()?.set_session_flag(active).await
+    }
+
+    pub async fn session_flag(&self) -> StorageResult<bool> {
+        self.history()?.session_flag().await
+    }
+
+    pub async fn import_bookmark(&self, url: String, label: String, at: i64) -> StorageResult<()> {
+        self.history()?.import_bookmark(url, label, at).await
+    }
+
     pub async fn close(self) -> StorageResult<()> {
         if let Some(storage) = self.storage {
             let checkpoint = storage.checkpoint().await;

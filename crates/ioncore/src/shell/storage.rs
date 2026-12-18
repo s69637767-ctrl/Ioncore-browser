@@ -96,6 +96,14 @@ pub enum StorageEvent {
         allowed: bool,
         result: Result<(), String>,
     },
+    SessionFlagLoaded {
+        was_active: bool,
+    },
+    SessionFlagSaved,
+    BookmarksImported {
+        seq: u64,
+        result: Result<usize, String>,
+    },
     AiSettingsLoaded {
         result: Result<Vec<(String, String)>, String>,
     },
@@ -187,6 +195,14 @@ enum Request {
         host: String,
         allowed: bool,
         at: i64,
+    },
+    LoadSessionFlag,
+    SetSessionFlag {
+        active: bool,
+    },
+    ImportBookmarks {
+        seq: u64,
+        items: Vec<(String, String)>,
     },
     LoadAiSettings,
     SaveAiSetting {
@@ -368,6 +384,27 @@ impl StorageService {
             .map(|value| value.as_secs() as i64)
             .unwrap_or(0);
         self.send(Request::SetFilterAllow { host, allowed, at })
+    }
+
+    pub fn load_session_flag(&self) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::LoadSessionFlag)
+    }
+
+    pub fn set_session_flag(&self, active: bool) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::SetSessionFlag { active })
+    }
+
+    pub fn import_bookmarks(&self, seq: u64, items: Vec<(String, String)>) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::ImportBookmarks { seq, items })
     }
 
     pub fn load_ai_settings(&self) -> bool {
@@ -778,6 +815,59 @@ fn run(
                     allowed,
                     result,
                 });
+            }
+            Request::LoadSessionFlag => {
+                if let Some(profile) = profile.as_ref() {
+                    match runtime.block_on(profile.session_flag()) {
+                        Ok(was_active) => {
+                            let _ = events.try_send(StorageEvent::SessionFlagLoaded { was_active });
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "session flag not read");
+                        }
+                    }
+                }
+            }
+            Request::SetSessionFlag { active } => {
+                if let Some(profile) = profile.as_ref() {
+                    if let Err(error) = runtime.block_on(profile.set_session_flag(active)) {
+                        tracing::warn!(%error, "session flag not saved");
+                    } else {
+                        let _ = events.try_send(StorageEvent::SessionFlagSaved);
+                    }
+                }
+            }
+            Request::ImportBookmarks { seq, items } => {
+                let result = match profile.as_ref() {
+                    Some(profile) => {
+                        let mut imported = 0usize;
+                        let mut failure = None;
+                        for (url, label) in items {
+                            match runtime.block_on(
+                                profile.import_bookmark(
+                                    url,
+                                    label,
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|value| value.as_secs() as i64)
+                                        .unwrap_or(0),
+                                ),
+                            ) {
+                                Ok(()) => imported += 1,
+                                Err(error) => {
+                                    failure = Some(error_text(error));
+                                    break;
+                                }
+                            }
+                        }
+                        match failure {
+                            Some(error) => Err(error),
+                            None => Ok(imported),
+                        }
+                    }
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::BookmarksImported { seq, result });
             }
             Request::LoadAiSettings => {
                 let result = match profile.as_ref() {

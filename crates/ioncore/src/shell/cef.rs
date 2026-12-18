@@ -27,6 +27,10 @@ type OnLoading = extern "C" fn(u64, c_int, c_int, c_int);
 type OnPaint = extern "C" fn(u64, c_int, *const c_void);
 type OnDownload = extern "C" fn(u64, u64, c_int, u64, u64, *const c_char);
 type OnCacheCleared = extern "C" fn();
+type OnPermissionRequest = extern "C" fn(u64, u64, c_int, *const c_char, u32);
+type OnPermissionDismissed = extern "C" fn(u64, u64);
+type OnJsDialog = extern "C" fn(u64, u64, c_int, *const c_char, *const c_char, *const c_char);
+type OnDevToolsResult = extern "C" fn(u64, *const c_char, *const c_char);
 
 #[repr(C)]
 struct Callbacks {
@@ -41,6 +45,11 @@ struct Callbacks {
     on_popup: OnString,
     on_download_update: OnDownload,
     on_cache_cleared: OnCacheCleared,
+    on_permission_request: OnPermissionRequest,
+    on_permission_dismissed: OnPermissionDismissed,
+    on_js_dialog: OnJsDialog,
+    on_js_dialog_closed: OnBeforeClose,
+    on_devtools_result: OnDevToolsResult,
 }
 
 unsafe extern "C" {
@@ -92,9 +101,18 @@ unsafe extern "C" {
         unmodified_character: u16,
     );
     fn ioncore_cef_set_download_dir(directory: *const c_char) -> c_int;
+    fn ioncore_cef_ime_commit(tag: u64, text: *const u16, length: usize) -> c_int;
     fn ioncore_cef_execute_js(tag: u64, code: *const c_char) -> c_int;
     fn ioncore_cef_frame_action(tag: u64, action: c_int) -> c_int;
     fn ioncore_cef_clear_cache() -> c_int;
+    fn ioncore_cef_permission_respond(tag: u64, prompt_id: u64, accept: c_int) -> c_int;
+    fn ioncore_cef_js_dialog_respond(
+        tag: u64,
+        dialog_id: u64,
+        accept: c_int,
+        text: *const c_char,
+    ) -> c_int;
+    fn ioncore_cef_devtools_open(tag: u64) -> c_int;
 }
 
 #[derive(Debug)]
@@ -136,6 +154,32 @@ pub enum BridgeEvent {
         path: String,
     },
     CacheCleared,
+    PermissionRequest {
+        tag: u64,
+        prompt_id: u64,
+        kind: i32,
+        origin: String,
+        permissions: u32,
+    },
+    PermissionDismissed {
+        tag: u64,
+        prompt_id: u64,
+    },
+    JsDialog {
+        tag: u64,
+        dialog_id: u64,
+        dialog_type: i32,
+        origin: String,
+        message: String,
+        default_text: String,
+    },
+    JsDialogClosed {
+        tag: u64,
+    },
+    DevTools {
+        tag: u64,
+        result: Result<String, String>,
+    },
     Failed {
         tag: u64,
         message: String,
@@ -167,6 +211,11 @@ static CALLBACKS: Callbacks = Callbacks {
     on_popup,
     on_download_update,
     on_cache_cleared,
+    on_permission_request,
+    on_permission_dismissed,
+    on_js_dialog,
+    on_js_dialog_closed,
+    on_devtools_result,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -313,6 +362,59 @@ extern "C" fn on_download_update(
 
 extern "C" fn on_cache_cleared() {
     push_event(BridgeEvent::CacheCleared);
+}
+
+extern "C" fn on_permission_request(
+    tag: u64,
+    prompt_id: u64,
+    kind: c_int,
+    origin: *const c_char,
+    permissions: u32,
+) {
+    push_event(BridgeEvent::PermissionRequest {
+        tag,
+        prompt_id,
+        kind,
+        origin: callback_string(origin),
+        permissions,
+    });
+}
+
+extern "C" fn on_permission_dismissed(tag: u64, prompt_id: u64) {
+    push_event(BridgeEvent::PermissionDismissed { tag, prompt_id });
+}
+
+extern "C" fn on_js_dialog(
+    tag: u64,
+    dialog_id: u64,
+    dialog_type: c_int,
+    origin: *const c_char,
+    message: *const c_char,
+    default_text: *const c_char,
+) {
+    push_event(BridgeEvent::JsDialog {
+        tag,
+        dialog_id,
+        dialog_type,
+        origin: callback_string(origin),
+        message: callback_string(message),
+        default_text: callback_string(default_text),
+    });
+}
+
+extern "C" fn on_js_dialog_closed(tag: u64) {
+    push_event(BridgeEvent::JsDialogClosed { tag });
+}
+
+extern "C" fn on_devtools_result(tag: u64, url: *const c_char, error: *const c_char) {
+    // SAFETY: the callback contract is a live NUL-terminated C string; reading
+    // only the first byte distinguishes empty from non-empty payloads.
+    let result = if url.is_null() || unsafe { *url } != 0 {
+        Ok(callback_string(url))
+    } else {
+        Err(callback_string(error))
+    };
+    push_event(BridgeEvent::DevTools { tag, result });
 }
 
 fn cstring(text: &str) -> Option<CString> {
@@ -595,6 +697,17 @@ pub fn set_download_dir(directory: &Path) -> bool {
     unsafe { ioncore_cef_set_download_dir(directory.as_ptr()) != 0 }
 }
 
+/// Commits composed text (UTF-16, BMP and astral) through the OSR IME path.
+pub fn ime_commit(tag: u64, text: &str) -> bool {
+    let units = text.encode_utf16().collect::<Vec<u16>>();
+    if units.is_empty() {
+        return false;
+    }
+    // SAFETY: the UTF-16 buffer is live for the duration of the call and the
+    // bridge copies it into the IME commit before returning.
+    unsafe { ioncore_cef_ime_commit(tag, units.as_ptr(), units.len()) != 0 }
+}
+
 pub fn execute_js(tag: u64, code: &str) -> bool {
     let Some(code) = cstring(code) else {
         return false;
@@ -616,4 +729,25 @@ pub fn frame_action(tag: u64, action: i32) -> bool {
 pub fn clear_cache() -> bool {
     // SAFETY: called on the main/UI thread after CEF initialization.
     unsafe { ioncore_cef_clear_cache() != 0 }
+}
+
+/// Requests DevTools for a browser tag. Returns `false` when remote debugging
+/// is unavailable, in which case `on_devtools_result` will not fire.
+pub fn devtools_open(tag: u64) -> bool {
+    // SAFETY: `ioncore_cef_devtools_open` is a plain C call on the UI thread.
+    let ok = unsafe { ioncore_cef_devtools_open(tag) };
+    ok != 0
+}
+
+pub fn permission_respond(tag: u64, prompt_id: u64, accept: bool) -> bool {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_permission_respond(tag, prompt_id, accept as c_int) != 0 }
+}
+
+pub fn js_dialog_respond(tag: u64, dialog_id: u64, accept: bool, text: &str) -> bool {
+    let Some(text) = cstring(text) else {
+        return false;
+    };
+    // SAFETY: the text is a live NUL-terminated string for the call.
+    unsafe { ioncore_cef_js_dialog_respond(tag, dialog_id, accept as c_int, text.as_ptr()) != 0 }
 }

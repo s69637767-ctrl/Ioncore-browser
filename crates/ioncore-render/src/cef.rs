@@ -339,6 +339,10 @@ impl Consumer {
             }
         };
         let changed = (id.0, id.1, epoch) != (self.active.0, self.active.1, self.epoch);
+        // A scale change recreates the OSR capture session with a new lease
+        // pool; the previous worker session must be retired before the new
+        // one registers, or its shown frame and pending copies leak.
+        let retired = changed.then_some((self.session, self.epoch));
         let key = FrameKey {
             session: if changed { token } else { self.session },
             generation: epoch,
@@ -356,6 +360,18 @@ impl Consumer {
             confirm_teardown,
             abandoned: false,
         });
+        if changed
+            && let Some((previous_session, previous_epoch)) = retired
+            && previous_session != 0
+            && !send(Command::EndFrameSession {
+                session: previous_session,
+                device_epoch: previous_epoch,
+            })
+        {
+            drop(lease);
+            self.poll();
+            return Ok(false);
+        }
         if changed
             && !send(Command::BeginFrameSession {
                 session: key.session,

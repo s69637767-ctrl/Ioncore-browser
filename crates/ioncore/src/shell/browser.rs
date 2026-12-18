@@ -9,7 +9,7 @@ use std::{
 };
 
 use ioncore_render::{compositor::UiAssets, worker::Command};
-use ioncore_storage::{SearchHit, SiteRule};
+use ioncore_storage::{SearchHit, SessionTab, SiteRule};
 use url::Url;
 use winit::{
     event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta},
@@ -26,7 +26,10 @@ use crate::{
         omnibox,
         storage::{StorageEvent, StorageService},
         tabs::Tabs,
-        ui::{self, DownloadStatus, Editor, Hit, MAX_HINTS, Panel, UiState},
+        ui::{
+            self, DialogBanner, DownloadStatus, Editor, Hit, MAX_HINTS, Panel, PermissionBanner,
+            UiState,
+        },
     },
 };
 
@@ -46,6 +49,46 @@ struct AiRequest {
     seq: u64,
     tab: u64,
     host: String,
+}
+
+#[derive(Debug, Clone)]
+struct PermissionPrompt {
+    tag: u64,
+    prompt_id: u64,
+    kind: i32,
+    origin: String,
+    permissions: u32,
+    seq: u64,
+}
+
+impl PermissionPrompt {
+    /// The persisted decision is keyed by the requesting origin, so it applies
+    /// regardless of which tab is active when the user answers.
+    fn origin_host(&self) -> Option<String> {
+        url_host(&self.origin).or_else(|| {
+            if self.origin.is_empty() {
+                None
+            } else {
+                Some(self.origin.clone())
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct JsDialogPrompt {
+    tag: u64,
+    dialog_id: u64,
+    dialog_type: i32,
+    origin: String,
+    message: String,
+    default_text: String,
+}
+
+fn permission_kind_code(permissions: u32) -> i64 {
+    // Persist per permission kind; media requests map each requested bit to a
+    // stable small integer derived from its bit position.
+    permissions.trailing_zeros() as i64
 }
 
 fn url_host(url: &str) -> Option<String> {
@@ -94,6 +137,20 @@ fn downloads_directory() -> PathBuf {
     std::env::var_os("HOME")
         .map(|home| PathBuf::from(home).join("Downloads"))
         .unwrap_or_else(std::env::temp_dir)
+}
+
+fn session_fingerprint(tabs: &Tabs) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let active = tabs.active_id();
+    for tab in tabs.iter() {
+        tab.id.hash(&mut hasher);
+        tab.url.hash(&mut hasher);
+        tab.title.hash(&mut hasher);
+    }
+    active.hash(&mut hasher);
+    tabs.len().hash(&mut hasher);
+    hasher.finish()
 }
 
 fn now_epoch() -> i64 {
@@ -250,6 +307,19 @@ fn virtual_key(code: KeyCode) -> i32 {
     }
 }
 
+/// Returns the BMP UTF-16 code units to deliver as `KEYEVENT_CHAR`, or `None`
+/// when the text contains an astral character that needs an IME commit.
+fn key_text_units(text: &str) -> Option<Vec<u16>> {
+    if text.chars().any(|ch| (ch as u32) > 0xFFFF) {
+        return None;
+    }
+    Some(
+        text.encode_utf16()
+            .filter(|unit| *unit >= 0x20 && *unit != 0x7F)
+            .collect(),
+    )
+}
+
 pub struct Shell {
     storage: StorageService,
     clipboard: ClipboardService,
@@ -267,6 +337,9 @@ pub struct Shell {
     paste_target: Option<PasteTarget>,
     cache_clear_pending: bool,
     status: Option<String>,
+    permission: Option<PermissionPrompt>,
+    permission_seq: u64,
+    js_dialog: Option<JsDialogPrompt>,
     hints: Vec<SearchHit>,
     hint_seq: u64,
     selected_hint: Option<usize>,
@@ -291,6 +364,10 @@ pub struct Shell {
     smoke_loaded: bool,
     smoke_reported: bool,
     paints_accepted: u64,
+    session_restored: bool,
+    session_seq: u64,
+    session_dirty: bool,
+    session_fingerprint: u64,
 }
 
 impl Shell {
@@ -327,6 +404,9 @@ impl Shell {
             paste_target: None,
             cache_clear_pending: false,
             status: None,
+            permission: None,
+            permission_seq: 0,
+            js_dialog: None,
             hints: Vec::new(),
             hint_seq: 0,
             selected_hint: None,
@@ -351,6 +431,10 @@ impl Shell {
             smoke_loaded: false,
             smoke_reported: false,
             paints_accepted: 0,
+            session_restored: false,
+            session_seq: 0,
+            session_dirty: false,
+            session_fingerprint: 0,
         })
     }
 
@@ -376,6 +460,7 @@ impl Shell {
     }
 
     pub fn shutdown(&mut self) -> Result<(), String> {
+        self.save_session();
         self.sender = None;
         self.clipboard.shutdown();
         self.storage.shutdown()
@@ -423,6 +508,27 @@ impl Shell {
                 ai_pending: self.ai_pending.is_some(),
                 private: self.storage.is_private(),
                 status: self.status.as_deref(),
+                permission: self.permission.as_ref().map(|prompt| {
+                    (
+                        prompt.origin.clone(),
+                        PermissionBanner {
+                            kind: prompt.kind,
+                            origin: prompt.origin.clone(),
+                            permissions: prompt.permissions,
+                        },
+                    )
+                }),
+                dialog: self.js_dialog.as_ref().map(|dialog| {
+                    (
+                        dialog.dialog_id,
+                        DialogBanner {
+                            kind: dialog.dialog_type,
+                            origin: dialog.origin.clone(),
+                            message: dialog.message.clone(),
+                            text: dialog.default_text.clone(),
+                        },
+                    )
+                }),
             };
             let scene = Arc::new(ui::build(self.width, self.height, &self.atlas, &state));
             if sender.try_send(Command::Ui(Some(scene))).is_ok() {
@@ -627,6 +733,78 @@ impl Shell {
     fn set_status(&mut self, status: impl Into<String>) {
         self.status = Some(status.into());
         self.ui_dirty = true;
+    }
+
+    fn answer_permission(&mut self, accept: bool) {
+        let Some(prompt) = self.permission.take() else {
+            return;
+        };
+        self.ui_dirty = true;
+        if !cef::permission_respond(prompt.tag, prompt.prompt_id, accept) {
+            self.set_status("Permission request expired");
+            return;
+        }
+        if self.storage.is_private() {
+            // Private mode never persists decisions and defaults to deny.
+            return;
+        }
+        let Some(host) = prompt.origin_host() else {
+            return;
+        };
+        let at = now_epoch();
+        self.permission_seq = self.permission_seq.wrapping_add(1);
+        if !self
+            .storage
+            .save_permission(host, permission_kind_code(prompt.permissions), accept, at)
+        {
+            tracing::warn!("permission save rejected by full storage queue");
+        }
+    }
+
+    fn answer_js_dialog(&mut self, accept: bool) {
+        let Some(dialog) = self.js_dialog.take() else {
+            return;
+        };
+        self.ui_dirty = true;
+        let text = if accept && dialog.dialog_type == 2 {
+            dialog.default_text.clone()
+        } else {
+            String::new()
+        };
+        if !cef::js_dialog_respond(dialog.tag, dialog.dialog_id, accept, &text) {
+            self.set_status("Dialog expired");
+        }
+    }
+
+    fn save_session(&mut self) {
+        if self.storage.is_private() {
+            return;
+        }
+        let active = self.tabs.active_id();
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| SessionTab {
+                url: tab.url.clone(),
+                title: tab.display_title().to_owned(),
+                active: Some(tab.id) == active,
+            })
+            .collect();
+        if !self.storage.save_session(tabs) {
+            tracing::warn!("session save rejected by full storage queue");
+        }
+    }
+
+    fn restore_session(&mut self) {
+        if self.storage.is_private() || self.smoke_target.is_some() || self.session_restored {
+            return;
+        }
+        self.session_restored = true;
+        self.session_seq = self.session_seq.wrapping_add(1);
+        let seq = self.session_seq;
+        if !self.storage.load_session(seq) {
+            tracing::warn!("session restore rejected by full storage queue");
+        }
     }
 
     fn reset_rule_state(&mut self) {
@@ -1126,6 +1304,34 @@ impl Shell {
         Ok(())
     }
 
+    fn dialog_key(&mut self, event: &KeyEvent, named: Option<NamedKey>) -> Result<(), String> {
+        if event.state != ElementState::Pressed {
+            return Ok(());
+        }
+        if named == Some(NamedKey::Enter) {
+            self.answer_js_dialog(true);
+            return Ok(());
+        }
+        if named == Some(NamedKey::Escape) {
+            self.answer_js_dialog(false);
+            return Ok(());
+        }
+        if named == Some(NamedKey::Backspace)
+            && let Some(dialog) = self.js_dialog.as_mut()
+        {
+            dialog.default_text.pop();
+            self.ui_dirty = true;
+            return Ok(());
+        }
+        if let Some(text) = event.text.as_ref()
+            && let Some(dialog) = self.js_dialog.as_mut()
+        {
+            dialog.default_text.push_str(text);
+            self.ui_dirty = true;
+        }
+        Ok(())
+    }
+
     fn ai_editor_key(
         &mut self,
         event: &KeyEvent,
@@ -1279,7 +1485,15 @@ impl Shell {
                 self.reload_active();
                 return Ok(());
             }
+            if code == Some(KeyCode::F12) || (ctrl && shift && code == Some(KeyCode::KeyI)) {
+                self.open_devtools();
+                return Ok(());
+            }
             if named == Some(NamedKey::Escape) {
+                if self.js_dialog.is_some() {
+                    self.answer_js_dialog(false);
+                    return Ok(());
+                }
                 if self.editor.is_some() {
                     self.cancel_editor();
                 } else if self.ai_editor.is_some() {
@@ -1292,6 +1506,9 @@ impl Shell {
                 }
                 return Ok(());
             }
+        }
+        if self.js_dialog.is_some() {
+            return self.dialog_key(event, named);
         }
         if self.editor.is_some() {
             return self.editor_key(event, named, ctrl, alt);
@@ -1311,10 +1528,15 @@ impl Shell {
                     && !alt
                     && let Some(text) = event.text.as_ref()
                 {
-                    let bytes = text.as_bytes();
-                    if bytes.len() == 1 && bytes[0] >= 0x20 && bytes[0] != 0x7F {
-                        let character = u16::from(bytes[0]);
-                        cef::key(tag, cef::KEY_CHAR, self.modifiers, vk, character, character);
+                    match key_text_units(text) {
+                        Some(units) => {
+                            for unit in units {
+                                cef::key(tag, cef::KEY_CHAR, self.modifiers, vk, unit, unit);
+                            }
+                        }
+                        None => {
+                            cef::ime_commit(tag, text);
+                        }
                     }
                 }
             }
@@ -1335,6 +1557,16 @@ impl Shell {
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Hit {
+        if let Some(hit) = ui::overlay_hit_test(
+            self.width,
+            self.height,
+            self.permission.is_some(),
+            self.js_dialog.is_some(),
+            x,
+            y,
+        ) {
+            return hit;
+        }
         if self.panel != Panel::None
             && let Some(hit) = ui::panel_hit_test(self.width, self.panel, x, y)
         {
@@ -1448,6 +1680,22 @@ impl Shell {
                     }
                     Hit::RuleDelete => {
                         self.delete_rule();
+                        return Ok(());
+                    }
+                    Hit::PermissionAccept => {
+                        self.answer_permission(true);
+                        return Ok(());
+                    }
+                    Hit::PermissionDeny => {
+                        self.answer_permission(false);
+                        return Ok(());
+                    }
+                    Hit::DialogAccept => {
+                        self.answer_js_dialog(true);
+                        return Ok(());
+                    }
+                    Hit::DialogCancel => {
+                        self.answer_js_dialog(false);
                         return Ok(());
                     }
                     Hit::Page | Hit::None => {
@@ -1688,6 +1936,64 @@ impl Shell {
                     }
                     self.ui_dirty = true;
                 }
+                StorageEvent::Permission {
+                    seq,
+                    host: _,
+                    kind: _,
+                    result,
+                } => {
+                    if self
+                        .permission
+                        .as_ref()
+                        .is_none_or(|prompt| prompt.seq != seq)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(allowed)) => {
+                            // Persisted decision: apply silently.
+                            let prompt = self.permission.take();
+                            if let Some(prompt) = prompt {
+                                cef::permission_respond(prompt.tag, prompt.prompt_id, allowed);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "permission lookup failed");
+                        }
+                    }
+                    self.ui_dirty = true;
+                }
+                StorageEvent::PermissionSaved { result } => {
+                    if let Err(error) = result {
+                        self.set_status(format!("Permission save failed: {error}"));
+                    }
+                }
+                StorageEvent::SessionSaved { result } => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "session save failed");
+                    }
+                }
+                StorageEvent::SessionLoaded { seq, result } => {
+                    if self.session_restored
+                        && seq == self.session_seq
+                        && let Ok(tabs) = result
+                        && !tabs.is_empty()
+                        && !self.started
+                    {
+                        let entries: Vec<(String, String)> = tabs
+                            .iter()
+                            .map(|tab| (tab.url.clone(), tab.title.clone()))
+                            .collect();
+                        let active = tabs
+                            .iter()
+                            .position(|tab| tab.active)
+                            .unwrap_or(entries.len().saturating_sub(1));
+                        if self.tabs.restore(&entries, active) {
+                            self.ui_dirty = true;
+                        }
+                    }
+                }
                 StorageEvent::HistoryCleared { result } => match result {
                     Ok(count) => {
                         self.set_status(format!("History cleared ({count} pages)"));
@@ -1770,11 +2076,116 @@ impl Shell {
         Ok(())
     }
 
+    fn on_permission_request(
+        &mut self,
+        tag: u64,
+        prompt_id: u64,
+        kind: i32,
+        origin: String,
+        permissions: u32,
+    ) {
+        // Requests from a background tab are denied instead of surfacing a
+        // banner for a page the user cannot see.
+        if self.tabs.active_id() != Some(tag) {
+            cef::permission_respond(tag, prompt_id, false);
+            return;
+        }
+        // Private mode never prompts and never persists: deny by default.
+        if self.storage.is_private() {
+            cef::permission_respond(tag, prompt_id, false);
+            self.set_status("Permission denied in private mode");
+            return;
+        }
+        // An existing prompt for this origin is replaced by the new request.
+        if let Some(previous) = self.permission.take() {
+            cef::permission_respond(previous.tag, previous.prompt_id, false);
+        }
+        self.permission_seq = self.permission_seq.wrapping_add(1);
+        let seq = self.permission_seq;
+        self.permission = Some(PermissionPrompt {
+            tag,
+            prompt_id,
+            kind,
+            origin: origin.clone(),
+            permissions,
+            seq,
+        });
+        self.ui_dirty = true;
+        // A previously saved decision for this origin/kind is applied without
+        // prompting again.
+        let host = url_host(&origin).unwrap_or_else(|| origin.clone());
+        let permission_kind = permission_kind_code(permissions);
+        if !self.storage.lookup_permission(seq, host, permission_kind) {
+            tracing::warn!("permission lookup rejected by full storage queue");
+        }
+    }
+
+    fn on_js_dialog(
+        &mut self,
+        tag: u64,
+        dialog_id: u64,
+        dialog_type: i32,
+        origin: String,
+        message: String,
+        default_text: String,
+    ) {
+        // Dialogs from a background tab are cancelled; the page cannot block.
+        if self.tabs.active_id() != Some(tag) {
+            cef::js_dialog_respond(tag, dialog_id, false, "");
+            return;
+        }
+        // A newer dialog supersedes an older unanswered one.
+        if let Some(previous) = self.js_dialog.take() {
+            cef::js_dialog_respond(previous.tag, previous.dialog_id, false, "");
+        }
+        self.js_dialog = Some(JsDialogPrompt {
+            tag,
+            dialog_id,
+            dialog_type,
+            origin,
+            message,
+            default_text,
+        });
+        self.ui_dirty = true;
+    }
+
+    fn on_devtools_result(&mut self, tag: u64, result: Result<String, String>) {
+        if self.tabs.active_id() != Some(tag) {
+            return;
+        }
+        match result {
+            Ok(url) => {
+                if let Err(error) = self.open_tab(&url) {
+                    self.set_status(format!("DevTools failed to open: {error}"));
+                }
+            }
+            Err(error) => self.set_status(format!("DevTools unavailable: {error}")),
+        }
+        self.ui_dirty = true;
+    }
+
+    fn open_devtools(&mut self) {
+        let Some(tag) = self.active_forward_tag() else {
+            return;
+        };
+        if !cef::devtools_open(tag) {
+            self.set_status("DevTools is unavailable");
+            return;
+        }
+        self.set_status("Opening DevTools...");
+    }
+
     fn on_closed(&mut self, tag: u64) {
         self.created.remove(&tag);
         self.creating.remove(&tag);
         self.closing.remove(&tag);
         self.forwarded_keys.clear();
+        // Pending native answers for this tag were dropped by the shell.
+        if self.tabs.active_id() == Some(tag) || self.tabs.get(tag).is_none() {
+            self.permission = None;
+            self.js_dialog = None;
+            self.ui_dirty = true;
+        }
         if self
             .page_button
             .is_some_and(|(button_tag, _)| button_tag == tag)
@@ -1930,6 +2341,37 @@ impl Shell {
                     self.status = Some("Browser cache cleared".into());
                     self.ui_dirty = true;
                 }
+                BridgeEvent::PermissionRequest {
+                    tag,
+                    prompt_id,
+                    kind,
+                    origin,
+                    permissions,
+                } => self.on_permission_request(tag, prompt_id, kind, origin, permissions),
+                BridgeEvent::PermissionDismissed { tag, prompt_id } => {
+                    if let Some(prompt) = self.permission.as_ref()
+                        && prompt.prompt_id == prompt_id
+                        && self.tabs.active_id() == Some(tag)
+                    {
+                        self.permission = None;
+                        self.ui_dirty = true;
+                    }
+                }
+                BridgeEvent::JsDialog {
+                    tag,
+                    dialog_id,
+                    dialog_type,
+                    origin,
+                    message,
+                    default_text,
+                } => self.on_js_dialog(tag, dialog_id, dialog_type, origin, message, default_text),
+                BridgeEvent::JsDialogClosed { tag } => {
+                    if self.tabs.active_id() == Some(tag) && self.js_dialog.is_some() {
+                        self.js_dialog = None;
+                        self.ui_dirty = true;
+                    }
+                }
+                BridgeEvent::DevTools { tag, result } => self.on_devtools_result(tag, result),
                 BridgeEvent::Failed { tag, message } => {
                     if failure.is_none() {
                         failure = Some(format!("CEF tag {tag}: {message}"));
@@ -1945,10 +2387,21 @@ impl Shell {
 
     pub fn after_cef_work(&mut self) {
         cef::poll();
+        self.restore_session();
+        let fingerprint = session_fingerprint(&self.tabs);
+        if fingerprint != self.session_fingerprint {
+            self.session_fingerprint = fingerprint;
+            self.session_dirty = true;
+        }
+        if self.session_dirty {
+            self.session_dirty = false;
+            self.save_session();
+        }
         self.publish_ui();
     }
 
     pub fn request_close(&mut self) {
+        self.save_session();
         self.close_all = true;
         let created = self.created.iter().copied().collect::<Vec<_>>();
         for tag in created {

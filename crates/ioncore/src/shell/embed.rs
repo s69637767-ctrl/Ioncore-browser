@@ -856,6 +856,281 @@ pub enum EmbedCommand {
     Stop,
 }
 
+/// SHA-256 (FIPS 180-4) pure-Rust implementation for model download
+/// verification. No external crypto crates are used.
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffered: usize,
+    length: u64,
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0u8; 64],
+            buffered: 0,
+            length: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8]) {
+        let mut w = [0u32; 64];
+        for (index, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes([
+                block[index * 4],
+                block[index * 4 + 1],
+                block[index * 4 + 2],
+                block[index * 4 + 3],
+            ]);
+        }
+        for index in 16..64 {
+            let s0 = w[index - 15].rotate_right(7)
+                ^ w[index - 15].rotate_right(18)
+                ^ (w[index - 15] >> 3);
+            let s1 = w[index - 2].rotate_right(17)
+                ^ w[index - 2].rotate_right(19)
+                ^ (w[index - 2] >> 10);
+            w[index] = w[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[index - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for index in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[index])
+                .wrapping_add(w[index]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.length = self.length.wrapping_add((data.len() as u64) * 8);
+        if self.buffered > 0 {
+            let take = (64 - self.buffered).min(data.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
+            self.buffered += take;
+            data = &data[take..];
+            if self.buffered == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffered = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let (block, rest) = data.split_at(64);
+            self.compress(block);
+            data = rest;
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffered = data.len();
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        let bits = self.length;
+        self.update(&[0x80]);
+        self.length = bits;
+        while self.buffered != 56 {
+            self.update(&[0]);
+            self.length = bits;
+        }
+        for byte in bits.to_be_bytes() {
+            self.buffer[self.buffered] = byte;
+            self.buffered += 1;
+        }
+        let block = self.buffer;
+        self.compress(&block);
+        let mut digest = [0u8; 32];
+        for (index, word) in self.state.iter().enumerate() {
+            digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+}
+
+fn decode_hex_const(text: &str) -> [u8; 32] {
+    const fn digit(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => 15,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut out = [0u8; 32];
+    let mut index = 0;
+    while index < 32 {
+        out[index] = (digit(bytes[index * 2]) << 4) | digit(bytes[index * 2 + 1]);
+        index += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+fn decode_hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, pair) in text.as_bytes().chunks(2).enumerate() {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out[index] = ((high << 4) | low) as u8;
+    }
+    Some(out)
+}
+
+const MODEL_WEIGHTS_BYTES: u64 = 90_868_376;
+const MODEL_WEIGHTS_SHA256: &str =
+    "53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cac4fab128d9db";
+const MODEL_VOCAB_BYTES: u64 = 231_508;
+const MODEL_VOCAB_SHA256: &str = "07eced375cec144d27c9002413e339478dec958f92fddbc551f295c992038a3";
+const MODEL_BASE_URL: &str =
+    "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main";
+const MODEL_MAX_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+struct ModelFile {
+    name: &'static str,
+    bytes: u64,
+    sha256: [u8; 32],
+}
+
+fn model_files() -> [ModelFile; 2] {
+    [
+        ModelFile {
+            name: "model.safetensors",
+            bytes: MODEL_WEIGHTS_BYTES,
+            sha256: decode_hex_const(MODEL_WEIGHTS_SHA256),
+        },
+        ModelFile {
+            name: "vocab.txt",
+            bytes: MODEL_VOCAB_BYTES,
+            sha256: decode_hex_const(MODEL_VOCAB_SHA256),
+        },
+    ]
+}
+
+async fn stream_to_file(
+    client: &ioncore_net::HttpsClient,
+    url: &str,
+    destination: &Path,
+    expected: &ModelFile,
+) -> Result<(), String> {
+    let temporary = destination.with_extension("part");
+    let file = fs::File::create(&temporary).map_err(|error| error.to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let result = {
+        let mut sink = |data: &[u8]| -> std::io::Result<()> {
+            hasher.update(data);
+            total = total.saturating_add(data.len() as u64);
+            if total > expected.bytes {
+                return Err(std::io::Error::other("model file exceeds pinned size"));
+            }
+            std::io::Write::write_all(&mut writer, data)
+        };
+        client
+            .get_stream(url, MODEL_MAX_DOWNLOAD_BYTES, &mut sink)
+            .await
+    };
+    if let Err(error) = std::io::Write::flush(&mut writer) {
+        return Err(error.to_string());
+    }
+    drop(writer);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    if total != expected.bytes {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!(
+            "{}: downloaded {total} bytes, expected {}",
+            expected.name, expected.bytes
+        ));
+    }
+    if hasher.finish() != expected.sha256 {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("{}: SHA-256 mismatch", expected.name));
+    }
+    fs::rename(&temporary, destination).map_err(|error| error.to_string())
+}
+
+/// Downloads the pinned MiniLM model into the profile cache through the strict
+/// DoH HTTPS client. Existing verified files are left untouched. Runs on the
+/// storage thread; the UI thread never performs network I/O.
+pub async fn ensure_model(profile: &crate::Profile) -> Result<PathBuf, String> {
+    if profile.is_private() {
+        return Err("model download is disabled in private mode".into());
+    }
+    let Some(directory) = profile.model_directory() else {
+        return Err("profile has no data directory".into());
+    };
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let client = profile.https_client().map_err(|error| error.to_string())?;
+    let mut changed = false;
+    for file in model_files() {
+        let destination = directory.join(file.name);
+        if let Ok(existing) = fs::read(&destination) {
+            let mut hasher = Sha256::new();
+            hasher.update(&existing);
+            if hasher.finish() == file.sha256 {
+                continue;
+            }
+        }
+        stream_to_file(
+            &client,
+            &format!("{MODEL_BASE_URL}/{}", file.name),
+            &destination,
+            &file,
+        )
+        .await?;
+        changed = true;
+    }
+    let _ = changed;
+    Ok(directory)
+}
+
 pub struct Embedder {
     commands: Option<SyncSender<EmbedCommand>>,
     thread: Option<JoinHandle<()>>,
@@ -873,12 +1148,20 @@ fn model_directory() -> Option<PathBuf> {
     Some(base.join("ioncore").join("models").join("all-MiniLM-L6-v2"))
 }
 
+/// Shared-data model location used when the profile cache has no model yet.
+pub fn fallback_model_directory() -> Option<PathBuf> {
+    if std::env::var_os("IONCORE_EMBEDDING_MODEL_DIR").is_some() {
+        return None;
+    }
+    model_directory()
+}
+
 impl Embedder {
     pub fn spawn() -> Self {
         Self::spawn_for(model_directory())
     }
 
-    fn spawn_for(directory: Option<PathBuf>) -> Self {
+    pub fn spawn_for(directory: Option<PathBuf>) -> Self {
         let (commands, receiver) = mpsc::sync_channel::<EmbedCommand>(EMBED_QUEUE);
         let thread = thread::Builder::new()
             .name("ioncore-embed".into())
@@ -1041,6 +1324,33 @@ mod tests {
         assert!(dot(&query, &related) > dot(&query, &unrelated));
         assert_eq!(query, model.embed("rust browser engine")?);
         Ok(())
+    }
+
+    #[test]
+    fn sha256_matches_reference_vectors() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"abc");
+        let digest = hasher
+            .finish()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(&[b'a'; 1_000_000] as &[u8; 1_000_000]);
+        let digest = hasher
+            .finish()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            digest,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        assert_eq!(decode_hex(&digest).map(|bytes| bytes.len()), Some(32));
     }
 
     #[test]

@@ -132,6 +132,28 @@ impl Tabs {
     pub fn ids(&self) -> Vec<u64> {
         self.items.iter().map(|tab| tab.id).collect()
     }
+
+    /// Restores a saved session: opens one placeholder tab per entry and
+    /// selects `active_index`. Returns `true` when tabs were replaced.
+    pub fn restore(&mut self, entries: &[(String, String)], active_index: usize) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        self.items.clear();
+        self.active = None;
+        for (url, title) in entries {
+            let id = self.open(url);
+            if !title.trim().is_empty()
+                && let Some(tab) = self.get_mut(id)
+            {
+                tab.title = title.clone();
+            }
+        }
+        if let Some(id) = self.items.get(active_index).map(|tab| tab.id) {
+            self.active = Some(id);
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -162,5 +184,30 @@ mod tests {
         let reopened = tabs.open("about:blank");
         assert_eq!(reopened, 4);
         assert_eq!(tabs.active_id(), Some(reopened));
+    }
+
+    #[test]
+    fn restore_replaces_tabs_titles_and_active_selection() {
+        let mut tabs = Tabs::new();
+        tabs.open("about:blank");
+        tabs.open("https://old.example/");
+        assert!(tabs.restore(
+            &[
+                ("https://example.com/".to_owned(), "Example".to_owned()),
+                ("https://rust-lang.org/".to_owned(), String::new()),
+            ],
+            1,
+        ));
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active_id(), tabs.iter().nth(1).map(|tab| tab.id));
+        assert_eq!(
+            tabs.active().map(|tab| tab.url.as_str()),
+            Some("https://rust-lang.org/")
+        );
+        assert_eq!(
+            tabs.iter().next().map(|tab| tab.title.as_str()),
+            Some("Example")
+        );
+        assert!(!tabs.restore(&[], 0));
     }
 }

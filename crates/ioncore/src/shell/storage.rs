@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::Profile;
-use ioncore_storage::{SearchHit, SiteRule};
+use ioncore_storage::{SearchHit, SessionTab, SiteRule};
 use tokio::runtime::Runtime;
 
 use super::{ai, embed::Embedder};
@@ -55,6 +55,22 @@ pub enum StorageEvent {
     HistoryCleared {
         result: Result<u64, String>,
     },
+    Permission {
+        seq: u64,
+        host: String,
+        kind: i64,
+        result: Result<Option<bool>, String>,
+    },
+    PermissionSaved {
+        result: Result<(), String>,
+    },
+    SessionSaved {
+        result: Result<(), String>,
+    },
+    SessionLoaded {
+        seq: u64,
+        result: Result<Vec<SessionTab>, String>,
+    },
 }
 
 enum Request {
@@ -98,6 +114,23 @@ enum Request {
         host: String,
     },
     ClearHistory,
+    LookupPermission {
+        seq: u64,
+        host: String,
+        kind: i64,
+    },
+    SavePermission {
+        host: String,
+        kind: i64,
+        allowed: bool,
+        at: i64,
+    },
+    SaveSession {
+        tabs: Vec<SessionTab>,
+    },
+    LoadSession {
+        seq: u64,
+    },
     Close {
         done: SyncSender<Result<(), String>>,
     },
@@ -216,6 +249,39 @@ impl StorageService {
         self.send(Request::ClearHistory)
     }
 
+    pub fn lookup_permission(&self, seq: u64, host: String, kind: i64) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::LookupPermission { seq, host, kind })
+    }
+
+    pub fn save_permission(&self, host: String, kind: i64, allowed: bool, at: i64) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::SavePermission {
+            host,
+            kind,
+            allowed,
+            at,
+        })
+    }
+
+    pub fn save_session(&self, tabs: Vec<SessionTab>) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::SaveSession { tabs })
+    }
+
+    pub fn load_session(&self, seq: u64) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::LoadSession { seq })
+    }
+
     pub fn poll(&self, limit: usize) -> Vec<StorageEvent> {
         let mut events = Vec::new();
         for _ in 0..limit {
@@ -273,6 +339,19 @@ fn generate_and_store(
     Ok(rule)
 }
 
+fn model_directory_for(profile: &Profile) -> Option<std::path::PathBuf> {
+    profile
+        .model_directory()
+        .filter(|directory| {
+            directory.join("model.safetensors").is_file() && directory.join("vocab.txt").is_file()
+        })
+        .or_else(|| {
+            let _ = profile;
+            None
+        })
+        .or_else(super::embed::fallback_model_directory)
+}
+
 fn run(
     profile: Profile,
     requests: Receiver<Request>,
@@ -282,7 +361,8 @@ fn run(
         .enable_all()
         .build()
         .map_err(error_text)?;
-    let embedder = (!profile.is_private()).then(Embedder::spawn);
+    let embedder =
+        (!profile.is_private()).then(|| Embedder::spawn_for(model_directory_for(&profile)));
     let mut profile = Some(profile);
     let mut outcome = Ok(());
     while let Ok(request) = requests.recv() {
@@ -435,6 +515,56 @@ fn run(
                     None => Err("storage is closing".into()),
                 };
                 let _ = events.try_send(StorageEvent::HistoryCleared { result });
+            }
+            Request::LookupPermission { seq, host, kind } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.permission(host.clone(), kind))
+                        .map_err(error_text),
+                    Some(_) => Err("permissions disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::Permission {
+                    seq,
+                    host,
+                    kind,
+                    result,
+                });
+            }
+            Request::SavePermission {
+                host,
+                kind,
+                allowed,
+                at,
+            } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.set_permission(host, kind, allowed, at))
+                        .map_err(error_text),
+                    Some(_) => Err("permissions disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::PermissionSaved { result });
+            }
+            Request::SaveSession { tabs } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.save_session(tabs))
+                        .map_err(error_text),
+                    Some(_) => Err("session saving disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::SessionSaved { result });
+            }
+            Request::LoadSession { seq } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => {
+                        runtime.block_on(profile.load_session()).map_err(error_text)
+                    }
+                    Some(_) => Err("session loading disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::SessionLoaded { seq, result });
             }
             Request::Close { done } => {
                 let result = match profile.take() {

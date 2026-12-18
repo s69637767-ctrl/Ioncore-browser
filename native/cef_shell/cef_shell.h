@@ -4,6 +4,7 @@
 #ifndef IONCORE_CEF_SHELL_H_
 #define IONCORE_CEF_SHELL_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -34,6 +35,23 @@ typedef struct ioncore_cef_callbacks {
                              const char* path);
   // Asynchronous browsing data/cache cleanup finished.
   void (*on_cache_cleared)(void);
+  // Permission request for |tag| (origins are UTF-8). |kind| is 0 for media
+  // access, 1 for a persistent permission prompt. |prompt_id| is echoed in
+  // ioncore_cef_permission_respond.
+  void (*on_permission_request)(uint64_t tag, uint64_t prompt_id, int kind,
+                                const char* origin, uint32_t permissions);
+  // A pending permission prompt was dismissed without a response.
+  void (*on_permission_dismissed)(uint64_t tag, uint64_t prompt_id);
+  // JavaScript dialog. |dialog_type| matches cef_jsdialog_type_t; strings are
+  // UTF-8 and empty when absent.
+  void (*on_js_dialog)(uint64_t tag, uint64_t dialog_id, int dialog_type,
+                       const char* origin, const char* message,
+                       const char* default_text);
+  // The page reset or closed its dialog state.
+  void (*on_js_dialog_closed)(uint64_t tag);
+  // DevTools lookup finished. |url| is the frontend URL (empty on failure) and
+  // |error| describes the failure when |url| is empty.
+  void (*on_devtools_result)(uint64_t tag, const char* url, const char* error);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that
@@ -87,6 +105,27 @@ void ioncore_cef_mouse_wheel(uint64_t tag, int x, int y, int dx, int dy,
 void ioncore_cef_key(uint64_t tag, int type, uint32_t modifiers,
                      int windows_key_code, int native_key_code,
                      uint16_t character, uint16_t unmodified_character);
+
+// Commits |length| UTF-16 code units of composed text to the focused frame.
+// Used for characters outside the BMP, which cannot be expressed as one
+// CefKeyEvent::character. Returns 1 when the browser accepted the commit.
+int ioncore_cef_ime_commit(uint64_t tag, const uint16_t* text, size_t length);
+
+// Answers a permission request previously reported by on_permission_request.
+// |accept| != 0 allows the requested permissions, 0 denies them. Returns 1 when
+// a matching pending request was resolved.
+int ioncore_cef_permission_respond(uint64_t tag, uint64_t prompt_id, int accept);
+
+// Answers a JavaScript dialog reported by on_js_dialog. |text| is the UTF-8
+// prompt result (may be NULL). Returns 1 when a matching dialog was resolved.
+// Asks the DevTools agent of |tag| for its target info and resolves the
+// devtools frontend URL via the remote debugging HTTP endpoint. Returns 1 when
+// the lookup was started (result arrives through on_devtools_result) and 0 when
+// remote debugging is unavailable or the tag is unknown.
+int ioncore_cef_devtools_open(uint64_t tag);
+
+int ioncore_cef_js_dialog_respond(uint64_t tag, uint64_t dialog_id, int accept,
+                                  const char* text);
 
 #ifdef __cplusplus
 }

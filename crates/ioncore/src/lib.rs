@@ -1,8 +1,12 @@
-use std::{env, io, path::PathBuf};
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+};
 
 use ioncore_net::{DohEndpoint, DohResolver, HttpsClient};
 use ioncore_storage::{
-    Bookmark, Page, Result as StorageResult, SearchHit, SiteRule, Storage, StorageError, Visit,
+    Bookmark, Page, Result as StorageResult, SearchHit, SessionTab, SiteRule, Storage,
+    StorageError, Visit,
 };
 use url::Url;
 
@@ -13,6 +17,7 @@ pub mod shell;
 pub struct Profile {
     resolver: DohResolver,
     storage: Option<Storage>,
+    data_directory: Option<PathBuf>,
 }
 
 fn default_directory() -> io::Result<PathBuf> {
@@ -36,7 +41,7 @@ impl Profile {
         private: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let resolver = DohResolver::new(DohEndpoint::provisioned()?)?;
-        let storage = if private {
+        let data_directory = if private {
             None
         } else {
             let directory = match directory {
@@ -47,9 +52,19 @@ impl Profile {
             #[cfg(unix)]
             builder.mode(0o700);
             builder.recursive(true).create(&directory).await?;
-            Some(Storage::open(directory.join("history.db"), EMBEDDING_DIMENSIONS).await?)
+            Some(directory)
         };
-        Ok(Self { resolver, storage })
+        let storage = match data_directory.as_ref() {
+            Some(directory) => {
+                Some(Storage::open(directory.join("history.db"), EMBEDDING_DIMENSIONS).await?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            resolver,
+            storage,
+            data_directory,
+        })
     }
 
     pub fn resolver(&self) -> &DohResolver {
@@ -70,6 +85,20 @@ impl Profile {
 
     pub fn is_private(&self) -> bool {
         self.storage.is_none()
+    }
+
+    pub fn data_directory(&self) -> Option<&Path> {
+        self.data_directory.as_deref()
+    }
+
+    pub fn model_directory(&self) -> Option<PathBuf> {
+        self.data_directory
+            .as_ref()
+            .map(|directory| directory.join("models").join("all-MiniLM-L6-v2"))
+    }
+
+    pub async fn ensure_embedding_model(&self) -> Result<PathBuf, String> {
+        crate::shell::embed::ensure_model(self).await
     }
 
     fn history(&self) -> StorageResult<&Storage> {
@@ -152,6 +181,32 @@ impl Profile {
 
     pub async fn clear_history(&self) -> StorageResult<u64> {
         self.history()?.clear_history().await
+    }
+
+    pub async fn set_permission(
+        &self,
+        host: String,
+        kind: i64,
+        allowed: bool,
+        at: i64,
+    ) -> StorageResult<()> {
+        self.history()?
+            .set_permission(Self::normalize_host(&host)?, kind, allowed, at)
+            .await
+    }
+
+    pub async fn permission(&self, host: String, kind: i64) -> StorageResult<Option<bool>> {
+        self.history()?
+            .permission(Self::normalize_host(&host)?, kind)
+            .await
+    }
+
+    pub async fn save_session(&self, tabs: Vec<SessionTab>) -> StorageResult<()> {
+        self.history()?.save_session(tabs).await
+    }
+
+    pub async fn load_session(&self) -> StorageResult<Vec<SessionTab>> {
+        self.history()?.load_session().await
     }
 
     pub async fn close(self) -> StorageResult<()> {

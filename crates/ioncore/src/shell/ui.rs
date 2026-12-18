@@ -122,6 +122,119 @@ pub struct DownloadStatus {
     pub received: u64,
 }
 
+/// View data for a site permission banner rendered over the page area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionBanner {
+    pub kind: i32,
+    pub origin: String,
+    pub permissions: u32,
+}
+
+/// View data for a JavaScript dialog banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogBanner {
+    pub kind: i32,
+    pub origin: String,
+    pub message: String,
+    pub text: String,
+}
+
+pub const BANNER_HEIGHT: f32 = 44.0;
+pub const BANNER_BUTTON_WIDTH: f32 = 64.0;
+pub const BANNER_BUTTON_HEIGHT: f32 = 24.0;
+
+fn banner_button_rects(banner: Rect) -> (Rect, Rect) {
+    let y = banner.y + (banner.height - BANNER_BUTTON_HEIGHT) / 2.0;
+    let accept = Rect {
+        x: banner.x + banner.width - BANNER_BUTTON_WIDTH - 8.0,
+        y,
+        width: BANNER_BUTTON_WIDTH,
+        height: BANNER_BUTTON_HEIGHT,
+    };
+    let deny = Rect {
+        x: accept.x - BANNER_BUTTON_WIDTH - 8.0,
+        y,
+        width: BANNER_BUTTON_WIDTH,
+        height: BANNER_BUTTON_HEIGHT,
+    };
+    (accept, deny)
+}
+
+pub(crate) fn permission_label(permissions: u32) -> String {
+    const NAMES: &[(u32, &str)] = &[
+        (1 << 2, "camera"),
+        (1 << 12, "microphone"),
+        (1 << 8, "location"),
+        (1 << 15, "notifications"),
+        (1 << 4, "clipboard"),
+        (1 << 17, "pointer lock"),
+        (1 << 16, "keyboard lock"),
+    ];
+    let mut names = Vec::new();
+    for (bit, name) in NAMES {
+        if permissions & bit != 0 {
+            names.push(*name);
+        }
+    }
+    if names.is_empty() {
+        format!("access ({permissions:#x})")
+    } else {
+        names.join(", ")
+    }
+}
+
+fn permission_rect(window_width: f32) -> Rect {
+    Rect {
+        x: 12.0,
+        y: CHROME_HEIGHT + 8.0,
+        width: (window_width - 24.0).min(520.0),
+        height: BANNER_HEIGHT,
+    }
+}
+
+pub fn dialog_rect(window_width: f32, window_height: f32) -> Rect {
+    let height = 132.0;
+    Rect {
+        x: ((window_width - 440.0) / 2.0).max(12.0),
+        y: CHROME_HEIGHT + ((window_height - CHROME_HEIGHT - height) / 2.0).max(12.0),
+        width: (440.0f32).min((window_width - 24.0).max(240.0)),
+        height,
+    }
+}
+
+/// Hit-tests the permission banner and dialog overlays. Checked before the
+/// chrome hit test so buttons take precedence over the page underneath.
+pub fn overlay_hit_test(
+    window_width: f32,
+    window_height: f32,
+    has_permission: bool,
+    has_dialog: bool,
+    x: f32,
+    y: f32,
+) -> Option<Hit> {
+    if has_dialog {
+        let dialog = dialog_rect(window_width, window_height);
+        let (accept, cancel) = banner_button_rects(dialog);
+        if accept.contains(x, y) {
+            return Some(Hit::DialogAccept);
+        }
+        if cancel.contains(x, y) {
+            return Some(Hit::DialogCancel);
+        }
+    }
+    if has_permission {
+        let permission = permission_rect(window_width);
+        let (accept, deny) = banner_button_rects(permission);
+        if accept.contains(x, y) {
+            return Some(Hit::PermissionAccept);
+        }
+        if deny.contains(x, y) {
+            return Some(Hit::PermissionDeny);
+        }
+    }
+    None
+}
+
 fn panel_rect(window_width: f32, panel: Panel) -> Option<Rect> {
     let (height, width) = match panel {
         Panel::None => return None,
@@ -213,6 +326,10 @@ pub enum Hit {
     AiGenerate,
     RuleToggle,
     RuleDelete,
+    PermissionAccept,
+    PermissionDeny,
+    DialogAccept,
+    DialogCancel,
 }
 
 pub fn hit_test(
@@ -455,6 +572,8 @@ pub struct UiState<'a> {
     pub ai_pending: bool,
     pub private: bool,
     pub status: Option<&'a str>,
+    pub permission: Option<(String, PermissionBanner)>,
+    pub dialog: Option<(u64, DialogBanner)>,
 }
 
 struct Painter<'a> {
@@ -950,6 +1069,75 @@ pub fn build(
         }
     }
 
+    if let Some((_, prompt)) = state.permission.as_ref() {
+        let rect = permission_rect(width);
+        let (accept, deny) = banner_button_rects(rect);
+        painter.rect(rect, BG_HINT_SELECTED, 0.94);
+        let label = if prompt.kind == 0 {
+            format!("{} access request", permission_label(prompt.permissions))
+        } else {
+            permission_label(prompt.permissions).to_owned()
+        };
+        let origin = prompt.origin.as_str();
+        let message = format!("{label}: {origin}");
+        let visible = painter.elide(&message, 13.0, (deny.x - rect.x - 24.0).max(40.0));
+        painter.text(rect.x + 10.0, rect.y, rect.height, &visible, 13.0, TEXT);
+        painter.rect(accept, BG_ADDRESS, 1.0);
+        painter.text(
+            accept.x + 12.0,
+            accept.y,
+            accept.height,
+            "Allow",
+            12.0,
+            TEXT,
+        );
+        painter.rect(deny, BG_ADDRESS, 1.0);
+        painter.text(deny.x + 14.0, deny.y, deny.height, "Deny", 12.0, TEXT);
+    }
+
+    if let Some((_, dialog)) = state.dialog.as_ref() {
+        let rect = dialog_rect(width, height);
+        let (accept, cancel) = banner_button_rects(rect);
+        painter.rect(rect, BG_HINT_SELECTED, 0.97);
+        let title = match dialog.kind {
+            1 => "Confirm",
+            2 => "Prompt",
+            _ => "Alert",
+        };
+        painter.text(rect.x + 10.0, rect.y + 6.0, 20.0, title, 13.0, TEXT);
+        let visible = painter.elide(&dialog.message, 12.0, (rect.width - 20.0).max(40.0));
+        painter.text(rect.x + 10.0, rect.y + 28.0, 20.0, &visible, 12.0, TEXT);
+        let visible = painter.elide(&dialog.origin, 11.0, (rect.width - 20.0).max(40.0));
+        painter.text(rect.x + 10.0, rect.y + 46.0, 16.0, &visible, 11.0, TEXT_DIM);
+        if dialog.kind == 2 {
+            painter.rect(
+                Rect {
+                    x: rect.x + 10.0,
+                    y: rect.y + 66.0,
+                    width: rect.width - 20.0,
+                    height: 24.0,
+                },
+                BG_ADDRESS_EDIT,
+                1.0,
+            );
+            let visible = painter.elide(&dialog.text, 13.0, (rect.width - 36.0).max(40.0));
+            painter.text(rect.x + 18.0, rect.y + 66.0, 24.0, &visible, 13.0, TEXT);
+        }
+        painter.rect(accept, BG_ADDRESS, 1.0);
+        painter.text(accept.x + 20.0, accept.y, accept.height, "OK", 12.0, TEXT);
+        if dialog.kind != 0 {
+            painter.rect(cancel, BG_ADDRESS, 1.0);
+            painter.text(
+                cancel.x + 16.0,
+                cancel.y,
+                cancel.height,
+                "Cancel",
+                12.0,
+                TEXT,
+            );
+        }
+    }
+
     painter.screen
 }
 
@@ -1040,6 +1228,36 @@ mod tests {
     }
 
     #[test]
+    fn overlay_hit_test_targets_banner_buttons_only() {
+        let width = 1000.0;
+        let height = 700.0;
+        assert_eq!(
+            overlay_hit_test(width, height, true, true, 200.0, CHROME_HEIGHT + 20.0),
+            None
+        );
+        let permission = permission_rect(width);
+        let (accept, deny) = banner_button_rects(permission);
+        assert_eq!(
+            overlay_hit_test(width, height, true, false, accept.x + 4.0, accept.y + 4.0),
+            Some(Hit::PermissionAccept)
+        );
+        assert_eq!(
+            overlay_hit_test(width, height, true, false, deny.x + 4.0, deny.y + 4.0),
+            Some(Hit::PermissionDeny)
+        );
+        let dialog = dialog_rect(width, height);
+        let (accept, cancel) = banner_button_rects(dialog);
+        assert_eq!(
+            overlay_hit_test(width, height, false, true, accept.x + 4.0, accept.y + 4.0),
+            Some(Hit::DialogAccept)
+        );
+        assert_eq!(
+            overlay_hit_test(width, height, false, true, cancel.x + 4.0, cancel.y + 4.0),
+            Some(Hit::DialogCancel)
+        );
+    }
+
+    #[test]
     fn scene_contains_page_rect_solids_and_text_quads() {
         let atlas = font::synthetic();
         let mut tabs = Tabs::new();
@@ -1057,6 +1275,8 @@ mod tests {
             ai_pending: false,
             private: false,
             status: None,
+            permission: None,
+            dialog: None,
         };
         let scene = build(1000.0, 700.0, &atlas, &state);
         let expected_top = 1.0 - 2.0 * CHROME_HEIGHT / 700.0;

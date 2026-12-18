@@ -309,3 +309,84 @@ async fn clear_history_removes_visits_and_unbookmarked_pages()
     db.checkpoint().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn permissions_and_session_round_trip_and_validate()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.db");
+    let db = Storage::open(path.clone(), 2).await?;
+    assert_eq!(db.permission("example.test".into(), 0).await?, None);
+    db.set_permission("example.test".into(), 0, true, 10)
+        .await?;
+    db.set_permission("example.test".into(), 1, false, 11)
+        .await?;
+    assert_eq!(db.permission("example.test".into(), 0).await?, Some(true));
+    assert_eq!(db.permission("example.test".into(), 1).await?, Some(false));
+    assert!(db.permission("bad host".into(), 0).await.is_err());
+    assert!(
+        db.set_permission("example.test".into(), 99, true, 12)
+            .await
+            .is_err()
+    );
+
+    let tabs = vec![
+        SessionTab {
+            url: "https://one.test/".into(),
+            title: "One".into(),
+            active: false,
+        },
+        SessionTab {
+            url: "https://two.test/".into(),
+            title: "Two".into(),
+            active: true,
+        },
+    ];
+    db.save_session(tabs.clone()).await?;
+    assert_eq!(db.load_session().await?, tabs);
+    db.save_session(vec![SessionTab {
+        url: "about:blank".into(),
+        title: String::new(),
+        active: true,
+    }])
+    .await?;
+    assert_eq!(db.load_session().await?.len(), 1);
+    assert!(
+        db.save_session(vec![
+            SessionTab {
+                url: "https://a.test/".into(),
+                title: String::new(),
+                active: true,
+            },
+            SessionTab {
+                url: "https://b.test/".into(),
+                title: String::new(),
+                active: true,
+            },
+        ])
+        .await
+        .is_err()
+    );
+    assert!(
+        db.save_session(
+            (0..100)
+                .map(|index| SessionTab {
+                    url: format!("https://{index}.test/"),
+                    title: String::new(),
+                    active: index == 0,
+                })
+                .collect()
+        )
+        .await
+        .is_err()
+    );
+    db.close().await?;
+    let reopened = Storage::open(path, 2).await?;
+    assert_eq!(
+        reopened.permission("example.test".into(), 0).await?,
+        Some(true)
+    );
+    assert_eq!(reopened.load_session().await?.len(), 1);
+    reopened.close().await?;
+    Ok(())
+}

@@ -4,6 +4,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <cstring>
+
 #include <atomic>
 #include <map>
 #include <string>
@@ -16,11 +21,19 @@
 #include "include/cef_cookie.h"
 #include "include/cef_display_handler.h"
 #include "include/cef_download_handler.h"
+#include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
+#include "include/cef_devtools_message_observer.h"
+#include "include/cef_parser.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_render_handler.h"
 #include "include/cef_request_context.h"
+#include "include/cef_urlrequest.h"
 #include "include/internal/cef_types.h"
+
+#include <cstdint>
+#include <utility>
 
 namespace {
 
@@ -31,6 +44,8 @@ struct View {
 };
 
 const ioncore_cef_callbacks* g_callbacks = nullptr;
+uint32_t g_devtools_port = 0;
+std::atomic<int> g_devtools_message_id{1};
 std::map<uint64_t, CefRefPtr<CefBrowser>> g_browsers;
 std::map<uint64_t, View> g_views;
 std::string g_download_dir;
@@ -225,6 +240,38 @@ View ViewFor(uint64_t tag) {
   return it->second;
 }
 
+struct PermissionEntry {
+  bool media = false;
+  uint32_t permissions = 0;
+  uint64_t cef_prompt_id = 0;
+  CefRefPtr<CefMediaAccessCallback> media_callback;
+  CefRefPtr<CefPermissionPromptCallback> prompt_callback;
+};
+
+using TaggedId = std::pair<uint64_t, uint64_t>;
+
+std::map<TaggedId, PermissionEntry> g_permissions;
+std::map<TaggedId, CefRefPtr<CefJSDialogCallback>> g_js_dialogs;
+uint64_t g_next_prompt_id = 1;
+uint64_t g_next_dialog_id = 1;
+
+void DropPromptsFor(uint64_t tag) {
+  for (auto it = g_permissions.begin(); it != g_permissions.end();) {
+    if (it->first.first == tag) {
+      it = g_permissions.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = g_js_dialogs.begin(); it != g_js_dialogs.end();) {
+    if (it->first.first == tag) {
+      it = g_js_dialogs.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 CefRefPtr<CefBrowserHost> HostFor(uint64_t tag) {
   auto it = g_browsers.find(tag);
   if (it == g_browsers.end() || !it->second) {
@@ -295,6 +342,8 @@ class ShellLifeSpanHandler : public CefLifeSpanHandler {
   }
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    (void)browser;
+    DropPromptsFor(tag_);
     g_browsers.erase(tag_);
     if (g_callbacks && g_callbacks->on_before_close) {
       g_callbacks->on_before_close(tag_);
@@ -446,6 +495,153 @@ class ShellDownloadHandler : public CefDownloadHandler {
   IMPLEMENT_REFCOUNTING(ShellDownloadHandler);
 };
 
+class ShellPermissionHandler : public CefPermissionHandler {
+ public:
+  explicit ShellPermissionHandler(uint64_t tag) : tag_(tag) {}
+
+  bool OnRequestMediaAccessPermission(
+      CefRefPtr<CefBrowser> browser,
+      CefRefPtr<CefFrame> frame,
+      const CefString& requesting_origin,
+      uint32_t requested_permissions,
+      CefRefPtr<CefMediaAccessCallback> callback) override {
+    (void)browser;
+    (void)frame;
+    if (!callback) {
+      return false;
+    }
+    const uint64_t id = g_next_prompt_id++;
+    PermissionEntry entry;
+    entry.media = true;
+    entry.permissions = requested_permissions;
+    entry.media_callback = callback;
+    g_permissions[{tag_, id}] = entry;
+    if (g_callbacks && g_callbacks->on_permission_request) {
+      const std::string origin = requesting_origin.ToString();
+      g_callbacks->on_permission_request(tag_, id, 0, origin.c_str(),
+                                         requested_permissions);
+    }
+    return true;
+  }
+
+  bool OnShowPermissionPrompt(
+      CefRefPtr<CefBrowser> browser,
+      uint64_t prompt_id,
+      const CefString& requesting_origin,
+      uint32_t requested_permissions,
+      CefRefPtr<CefPermissionPromptCallback> callback) override {
+    (void)browser;
+    if (!callback) {
+      return false;
+    }
+    const uint64_t id = g_next_prompt_id++;
+    PermissionEntry entry;
+    entry.media = false;
+    entry.permissions = requested_permissions;
+    entry.cef_prompt_id = prompt_id;
+    entry.prompt_callback = callback;
+    g_permissions[{tag_, id}] = entry;
+    if (g_callbacks && g_callbacks->on_permission_request) {
+      const std::string origin = requesting_origin.ToString();
+      g_callbacks->on_permission_request(tag_, id, 1, origin.c_str(),
+                                         requested_permissions);
+    }
+    return true;
+  }
+
+  void OnDismissPermissionPrompt(
+      CefRefPtr<CefBrowser> browser,
+      uint64_t prompt_id,
+      cef_permission_request_result_t result) override {
+    (void)browser;
+    (void)result;
+    for (auto it = g_permissions.begin(); it != g_permissions.end(); ++it) {
+      if (it->first.first == tag_ && !it->second.media &&
+          it->second.cef_prompt_id == prompt_id) {
+        const uint64_t id = it->first.second;
+        g_permissions.erase(it);
+        if (g_callbacks && g_callbacks->on_permission_dismissed) {
+          g_callbacks->on_permission_dismissed(tag_, id);
+        }
+        return;
+      }
+    }
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellPermissionHandler);
+};
+
+class ShellJSDialogHandler : public CefJSDialogHandler {
+ public:
+  explicit ShellJSDialogHandler(uint64_t tag) : tag_(tag) {}
+
+  bool OnJSDialog(CefRefPtr<CefBrowser> browser,
+                  const CefString& origin_url,
+                  JSDialogType dialog_type,
+                  const CefString& message_text,
+                  const CefString& default_prompt_text,
+                  CefRefPtr<CefJSDialogCallback> callback,
+                  bool& suppress_message) override {
+    (void)browser;
+    (void)suppress_message;
+    if (!callback) {
+      return false;
+    }
+    const uint64_t id = g_next_dialog_id++;
+    g_js_dialogs[{tag_, id}] = callback;
+    if (g_callbacks && g_callbacks->on_js_dialog) {
+      const std::string origin = origin_url.ToString();
+      const std::string message = message_text.ToString();
+      const std::string prompt = default_prompt_text.ToString();
+      g_callbacks->on_js_dialog(tag_, id, static_cast<int>(dialog_type),
+                                origin.c_str(), message.c_str(), prompt.c_str());
+    }
+    return true;
+  }
+
+  bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
+                            const CefString& message_text,
+                            bool is_reload,
+                            CefRefPtr<CefJSDialogCallback> callback) override {
+    (void)browser;
+    (void)is_reload;
+    if (!callback) {
+      return false;
+    }
+    const uint64_t id = g_next_dialog_id++;
+    g_js_dialogs[{tag_, id}] = callback;
+    if (g_callbacks && g_callbacks->on_js_dialog) {
+      const std::string message = message_text.ToString();
+      g_callbacks->on_js_dialog(tag_, id, 4, "", message.c_str(), "");
+    }
+    return true;
+  }
+
+  void OnResetDialogState(CefRefPtr<CefBrowser> browser) override {
+    (void)browser;
+    for (auto it = g_js_dialogs.begin(); it != g_js_dialogs.end();) {
+      if (it->first.first == tag_) {
+        it = g_js_dialogs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (g_callbacks && g_callbacks->on_js_dialog_closed) {
+      g_callbacks->on_js_dialog_closed(tag_);
+    }
+  }
+
+  void OnDialogClosed(CefRefPtr<CefBrowser> browser) override {
+    OnResetDialogState(browser);
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellJSDialogHandler);
+};
+
 class ShellClient : public CefClient {
  public:
   explicit ShellClient(uint64_t tag)
@@ -453,13 +649,21 @@ class ShellClient : public CefClient {
         life_(new ShellLifeSpanHandler(tag)),
         load_(new ShellLoadHandler(tag)),
         display_(new ShellDisplayHandler(tag)),
-        download_(new ShellDownloadHandler(tag)) {}
+        download_(new ShellDownloadHandler(tag)),
+        permission_(new ShellPermissionHandler(tag)),
+        jsdialog_(new ShellJSDialogHandler(tag)) {}
 
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return render_; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return life_; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return load_; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return display_; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return download_; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override {
+    return permission_;
+  }
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override {
+    return jsdialog_;
+  }
 
  private:
   CefRefPtr<ShellRenderHandler> render_;
@@ -467,7 +671,134 @@ class ShellClient : public CefClient {
   CefRefPtr<ShellLoadHandler> load_;
   CefRefPtr<ShellDisplayHandler> display_;
   CefRefPtr<ShellDownloadHandler> download_;
+  CefRefPtr<ShellPermissionHandler> permission_;
+  CefRefPtr<ShellJSDialogHandler> jsdialog_;
   IMPLEMENT_REFCOUNTING(ShellClient);
+};
+
+// Resolves the devtools frontend URL for a target by querying the remote
+// debugging HTTP endpoint (/json/list) with CefURLRequest.
+class DevToolsFrontendClient : public CefURLRequestClient {
+ public:
+  DevToolsFrontendClient(uint64_t tag, std::string target_id)
+      : tag_(tag), target_id_(std::move(target_id)) {}
+
+  void OnRequestComplete(CefRefPtr<CefURLRequest> request) override {
+    Finish(request->GetRequestStatus() == UR_SUCCESS,
+           request->GetRequestStatus() == UR_SUCCESS
+               ? std::string()
+               : std::string("DevTools HTTP request failed"));
+  }
+
+  void OnDownloadData(CefRefPtr<CefURLRequest> request, const void* data,
+                      size_t size) override {
+    body_.append(static_cast<const char*>(data), size);
+  }
+
+  void OnDownloadProgress(CefRefPtr<CefURLRequest> request, int64_t current,
+                          int64_t total) override {}
+  void OnUploadProgress(CefRefPtr<CefURLRequest> request, int64_t current,
+                        int64_t total) override {}
+  bool GetAuthCredentials(bool isProxy, const CefString& host, int port,
+                          const CefString& realm, const CefString& scheme,
+                          CefRefPtr<CefAuthCallback> callback) override {
+    return false;
+  }
+
+ private:
+  void Finish(bool ok, std::string error) {
+    if (done_) return;
+    done_ = true;
+    std::string url;
+    if (ok) {
+      CefRefPtr<CefValue> parsed = CefParseJSON(body_, JSON_PARSER_RFC);
+      if (parsed && parsed->GetType() == VTYPE_LIST) {
+        CefRefPtr<CefListValue> list = parsed->GetList();
+        for (size_t i = 0; i < list->GetSize(); ++i) {
+          CefRefPtr<CefDictionaryValue> entry = list->GetDictionary(i);
+          if (!entry || entry->GetString("id") != target_id_) {
+            continue;
+          }
+          url = entry->GetString("devtoolsFrontendUrl");
+          break;
+        }
+      }
+      if (!url.empty() && url.rfind("http", 0) != 0) {
+        url = "http://127.0.0.1:" + std::to_string(g_devtools_port) + url;
+      }
+      if (url.empty()) {
+        ok = false;
+        error = "target not listed";
+      }
+    }
+    if (g_callbacks && g_callbacks->on_devtools_result) {
+      g_callbacks->on_devtools_result(tag_, ok ? url.c_str() : "",
+                                      error.c_str());
+    }
+  }
+
+  uint64_t tag_;
+  std::string target_id_;
+  std::string body_;
+  bool done_ = false;
+  IMPLEMENT_REFCOUNTING(DevToolsFrontendClient);
+};
+
+// Captures Target.getTargetInfo result to learn the targetId of a browser tag.
+class DevToolsObserver : public CefDevToolsMessageObserver {
+ public:
+  DevToolsObserver(uint64_t tag, int message_id)
+      : tag_(tag), message_id_(message_id) {}
+
+  void SetMessageId(int id) { message_id_ = id; }
+
+  void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message_id,
+                              bool success, const void* result,
+                              size_t result_size) override {
+    if (message_id != message_id_ || !g_callbacks ||
+        !g_callbacks->on_devtools_result) {
+      return;
+    }
+    std::string target_id;
+    if (success && result) {
+      CefRefPtr<CefValue> parsed = CefParseJSON(
+          CefString(std::string(static_cast<const char*>(result), result_size)),
+          JSON_PARSER_RFC);
+      CefRefPtr<CefDictionaryValue> dict =
+          parsed ? parsed->GetDictionary() : nullptr;
+      CefRefPtr<CefDictionaryValue> info =
+          dict ? dict->GetDictionary("targetInfo") : nullptr;
+      if (info) {
+        target_id = info->GetString("targetId");
+      }
+    }
+    if (target_id.empty()) {
+      g_callbacks->on_devtools_result(tag_, "", "no target info");
+      return;
+    }
+    CefRefPtr<CefRequest> request = CefRequest::Create();
+    request->SetMethod("GET");
+    request->SetURL("http://127.0.0.1:" + std::to_string(g_devtools_port) +
+                    "/json/list");
+    request->SetFlags(UR_FLAG_SKIP_CACHE | UR_FLAG_DISABLE_CACHE);
+    CefURLRequest::Create(request, new DevToolsFrontendClient(tag_, target_id),
+                          nullptr);
+  }
+
+  bool OnDevToolsMessage(CefRefPtr<CefBrowser> browser, const void* message,
+                         size_t message_size) override {
+    return false;
+  }
+  void OnDevToolsEvent(CefRefPtr<CefBrowser> browser,
+                       const CefString& method, const void* params,
+                       size_t params_size) override {}
+  void OnDevToolsAgentAttached(CefRefPtr<CefBrowser> browser) override {}
+  void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {}
+
+ private:
+  uint64_t tag_;
+  int message_id_;
+  IMPLEMENT_REFCOUNTING(DevToolsObserver);
 };
 
 class ShellApp : public CefApp, public CefBrowserProcessHandler {
@@ -516,6 +847,32 @@ CefRefPtr<ShellApp>& AppInstance() {
   return app;
 }
 
+// Binds an ephemeral listener to reserve a TCP port, closes the socket and
+// returns the port for CEF's remote debugging HTTP server.
+uint32_t PickFreePort() {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return 0;
+  }
+  sockaddr_in address;
+  memset(&address, 0, sizeof(address));
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = 0;
+  if (bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+      listen(fd, 1) != 0) {
+    close(fd);
+    return 0;
+  }
+  socklen_t length = sizeof(address);
+  uint32_t port = 0;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) == 0) {
+    port = ntohs(address.sin_port);
+  }
+  close(fd);
+  return port;
+}
+
 }  // namespace
 
 extern "C" {
@@ -539,10 +896,12 @@ int ioncore_cef_initialize(int argc, char** argv, const char* subprocess_path,
   if (!AppInstance()) {
     AppInstance() = new ShellApp();
   }
+  g_devtools_port = PickFreePort();
   CefMainArgs main_args(argc, argv);
   CefSettings settings;
   settings.no_sandbox = 1;
   settings.windowless_rendering_enabled = 1;
+  settings.remote_debugging_port = static_cast<int>(g_devtools_port);
   settings.external_message_pump = 1;
   settings.log_severity = LOGSEVERITY_WARNING;
   CefString(&settings.browser_subprocess_path).FromString(subprocess_path);
@@ -566,8 +925,11 @@ void ioncore_cef_do_message_loop_work(void) {
 }
 
 void ioncore_cef_shutdown(void) {
+  g_devtools_port = 0;
   g_browsers.clear();
   g_views.clear();
+  g_permissions.clear();
+  g_js_dialogs.clear();
   g_download_dir.clear();
   g_cache_path.clear();
   g_clear_pending = false;
@@ -598,11 +960,18 @@ int ioncore_cef_create_browser(uint64_t tag, int width, int height, float scale,
 }
 
 void ioncore_cef_set_view(uint64_t tag, int width, int height, float scale) {
-  const bool had = g_views.count(tag) != 0;
-  g_views[tag] = View{width, height, scale > 0.0f ? scale : 1.0f};
+  const float next_scale = scale > 0.0f ? scale : 1.0f;
+  const auto existing = g_views.find(tag);
+  const bool had = existing != g_views.end();
+  const float previous_scale = had ? existing->second.scale : next_scale;
+  g_views[tag] = View{width, height, next_scale};
   if (had) {
     if (CefRefPtr<CefBrowserHost> host = HostFor(tag)) {
       host->NotifyMoveOrResizeStarted();
+      if (previous_scale != next_scale) {
+        // Scale changes recreate OSR capture sessions and their lease pools.
+        host->NotifyScreenInfoChanged();
+      }
       host->WasResized();
     }
   }
@@ -798,6 +1167,77 @@ void ioncore_cef_key(uint64_t tag, int type, uint32_t modifiers,
     event.focus_on_editable_field = 0;
     host->SendKeyEvent(event);
   }
+}
+
+int ioncore_cef_ime_commit(uint64_t tag, const uint16_t* text, size_t length) {
+  if (!text || length == 0) {
+    return 0;
+  }
+  CefRefPtr<CefBrowserHost> host = HostFor(tag);
+  if (!host) {
+    return 0;
+  }
+  CefString value(std::u16string(reinterpret_cast<const char16_t*>(text),
+                                  length));
+  host->ImeCommitText(value, CefRange(UINT32_MAX, UINT32_MAX), 0);
+  return 1;
+}
+
+int ioncore_cef_devtools_open(uint64_t tag) {
+  if (!g_callbacks || !g_callbacks->on_devtools_result || g_devtools_port == 0) {
+    return 0;
+  }
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return 0;
+  }
+  CefRefPtr<CefDevToolsMessageObserver> observer =
+      new DevToolsObserver(tag, 0);
+  it->second->GetHost()->AddDevToolsMessageObserver(observer);
+  int message_id = g_devtools_message_id.fetch_add(1);
+  static_cast<DevToolsObserver*>(observer.get())->SetMessageId(message_id);
+  it->second->GetHost()->ExecuteDevToolsMethod(message_id, "Target.getTargetInfo",
+                                               nullptr);
+  return 1;
+}
+
+int ioncore_cef_permission_respond(uint64_t tag, uint64_t prompt_id,
+                                   int accept) {
+  auto it = g_permissions.find({tag, prompt_id});
+  if (it == g_permissions.end()) {
+    return 0;
+  }
+  PermissionEntry entry = it->second;
+  g_permissions.erase(it);
+  if (entry.media) {
+    if (entry.media_callback) {
+      if (accept != 0) {
+        entry.media_callback->Continue(entry.permissions);
+      } else {
+        entry.media_callback->Cancel();
+      }
+    }
+  } else if (entry.prompt_callback) {
+    entry.prompt_callback->Continue(accept != 0
+                                        ? CEF_PERMISSION_RESULT_ACCEPT
+                                        : CEF_PERMISSION_RESULT_DENY);
+  }
+  return 1;
+}
+
+int ioncore_cef_js_dialog_respond(uint64_t tag, uint64_t dialog_id,
+                                  int accept, const char* text) {
+  auto it = g_js_dialogs.find({tag, dialog_id});
+  if (it == g_js_dialogs.end()) {
+    return 0;
+  }
+  CefRefPtr<CefJSDialogCallback> callback = it->second;
+  g_js_dialogs.erase(it);
+  if (!callback) {
+    return 0;
+  }
+  callback->Continue(accept != 0, CefString(text ? text : ""));
+  return 1;
 }
 
 }  // extern "C"

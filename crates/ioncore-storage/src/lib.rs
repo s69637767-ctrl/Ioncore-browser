@@ -2,7 +2,7 @@
 //! cloneable handles submit to a bounded queue without blocking the UI. WAL
 //! NORMAL preserves consistency but can lose recent commits on power failure.
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -91,7 +91,15 @@ pub struct SiteRule {
     pub updated_at: i64,
 }
 
-const SCHEMA_VERSION: i64 = 2;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTab {
+    pub url: String,
+    pub title: String,
+    pub active: bool,
+}
+
+const SCHEMA_VERSION: i64 = 3;
+const MAX_SESSION_TABS: usize = 64;
 const MAX_RULE_BYTES: usize = 256 * 1024;
 
 fn validate_domain(domain: &str) -> Result<()> {
@@ -111,6 +119,29 @@ fn validate_rule(rule: &SiteRule) -> Result<()> {
     validate_domain(&rule.domain)?;
     if rule.css.len() > MAX_RULE_BYTES || rule.js.len() > MAX_RULE_BYTES {
         return Err(StorageError::Invalid("site rule exceeds content limits"));
+    }
+    Ok(())
+}
+
+fn validate_permission_kind(kind: i64) -> Result<()> {
+    if !(0..=31).contains(&kind) {
+        return Err(StorageError::Invalid("invalid permission kind"));
+    }
+    Ok(())
+}
+
+fn validate_session(tabs: &[SessionTab]) -> Result<()> {
+    if tabs.len() > MAX_SESSION_TABS {
+        return Err(StorageError::Invalid("session has too many tabs"));
+    }
+    if tabs.iter().filter(|tab| tab.active).count() > 1 {
+        return Err(StorageError::Invalid("session has multiple active tabs"));
+    }
+    if tabs
+        .iter()
+        .any(|tab| tab.url.is_empty() || tab.url.len() > 8192 || tab.title.len() > 65536)
+    {
+        return Err(StorageError::Invalid("session tab exceeds content limits"));
     }
     Ok(())
 }
@@ -188,7 +219,7 @@ impl Database {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Re-read after acquiring the migration lock: another opener may have
         // created the schema between our initial version check and BEGIN.
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let mut version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(StorageError::Schema);
         }
@@ -208,13 +239,24 @@ impl Database {
                 "CREATE VIRTUAL TABLE page_vectors USING vec0(embedding float[{dimensions}]);"
             ))?;
             tx.execute("INSERT INTO storage_meta VALUES(1,?1)", [dimensions as i64])?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            version = 2;
         } else if version == 1 {
             tx.execute_batch(
                 "CREATE TABLE site_rules(domain TEXT PRIMARY KEY, css TEXT NOT NULL, js TEXT NOT NULL, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
             )?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            version = 2;
         }
+        if version < 3 {
+            tx.execute_batch(
+                "CREATE TABLE permissions(host TEXT NOT NULL, kind INTEGER NOT NULL, allowed INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(host, kind));
+                CREATE TABLE session_tabs(position INTEGER PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, active INTEGER NOT NULL);",
+            )?;
+            version = 3;
+        }
+        if version != SCHEMA_VERSION {
+            return Err(StorageError::Schema);
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         let stored: i64 = tx.query_row(
             "SELECT dimensions FROM storage_meta WHERE id=1",
             [],
@@ -228,6 +270,67 @@ impl Database {
             connection,
             dimensions,
         })
+    }
+
+    fn set_permission(&self, host: &str, kind: i64, allowed: bool, at: i64) -> Result<()> {
+        validate_domain(host)?;
+        validate_permission_kind(kind)?;
+        self.connection.execute(
+            "INSERT INTO permissions(host,kind,allowed,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(host,kind) DO UPDATE SET allowed=excluded.allowed,updated_at=excluded.updated_at",
+            params![host, kind, i64::from(allowed), at],
+        )?;
+        Ok(())
+    }
+
+    fn permission(&self, host: &str, kind: i64) -> Result<Option<bool>> {
+        validate_domain(host)?;
+        validate_permission_kind(kind)?;
+        let value: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT allowed FROM permissions WHERE host=?1 AND kind=?2",
+                params![host, kind],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map(|allowed| allowed != 0))
+    }
+
+    fn save_session(&mut self, tabs: &[SessionTab]) -> Result<()> {
+        validate_session(tabs)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO session_tabs(position,url,title,active) VALUES(?1,?2,?3,?4)",
+            )?;
+            for (position, tab) in tabs.iter().enumerate() {
+                statement.execute(params![
+                    position as i64,
+                    tab.url,
+                    tab.title,
+                    i64::from(tab.active)
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn load_session(&self) -> Result<Vec<SessionTab>> {
+        Ok(self
+            .connection
+            .prepare("SELECT url,title,active FROM session_tabs ORDER BY position LIMIT ?1")?
+            .query_map([MAX_SESSION_TABS as i64], |row| {
+                Ok(SessionTab {
+                    url: row.get(0)?,
+                    title: row.get(1)?,
+                    active: row.get::<_, i64>(2)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     fn embedding(&self, vector: &[f32]) -> Result<Vec<u8>> {
@@ -533,6 +636,30 @@ impl Storage {
     }
     pub async fn clear_history(&self) -> Result<u64> {
         self.call(|db| db.clear_history()).await
+    }
+    pub async fn set_permission(
+        &self,
+        host: String,
+        kind: i64,
+        allowed: bool,
+        at: i64,
+    ) -> Result<()> {
+        validate_domain(&host)?;
+        validate_permission_kind(kind)?;
+        self.call(move |db| db.set_permission(&host, kind, allowed, at))
+            .await
+    }
+    pub async fn permission(&self, host: String, kind: i64) -> Result<Option<bool>> {
+        validate_domain(&host)?;
+        validate_permission_kind(kind)?;
+        self.call(move |db| db.permission(&host, kind)).await
+    }
+    pub async fn save_session(&self, tabs: Vec<SessionTab>) -> Result<()> {
+        validate_session(&tabs)?;
+        self.call(move |db| db.save_session(&tabs)).await
+    }
+    pub async fn load_session(&self) -> Result<Vec<SessionTab>> {
+        self.call(|db| db.load_session()).await
     }
     /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
     /// reported; checkpointing never silently claims a fully flushed database.

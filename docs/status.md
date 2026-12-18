@@ -324,3 +324,56 @@ Browser smoke passed: https://example.com/ loaded, paints 2, leases completed 2,
 реальная генерация AI-правила требует внешнего OpenAI-совместимого endpoint,
 в автотестах проверены парсинг/экранирование и маршрутизация storage-сервиса;
 модель эмбеддингов устанавливается пользователем отдельно.
+
+## Этап 6 — Unicode/IME, hotkeys, HiDPI, DevTools, разрешения, сессия, релиз
+
+Этап 6 завершён. Ввод:IME-коммит идёт в CEF как UTF-16 (`ioncore_cef_ime_commit`),
+системные hotkeys (F5, F12, Ctrl+Shift+I) обрабатываются оболочкой независимо от
+раскладки; DevTools открывается как новая вкладка: `remote_debugging_port`
+выбирается свободным bind-сокетом, `Target.getTargetInfo` через
+`ExecuteDevToolsMethod` + `CefDevToolsMessageObserver` даёт `targetId`, затем
+`CefURLRequest` GET `/json/list` возвращает `devtoolsFrontendUrl`; при недоступности
+в строке статуса появляется сообщение. HiDPI: `sync_size` пересчитывает логический
+размер по `device_scale_factor`, а смена capture-сессии в `Consumer::paint` сначала
+отправляет `EndFrameSession` для старой `(session, epoch)`, что устраняет утечку
+lease-сессий.
+
+Разрешения: `CefMediaAccessCallback`/`CefPermissionPromptCallback` пробрасываются
+через `on_permission_request` (kind 0/1), компактный баннер с Allow/Deny
+поверх страницы; в `--private` решение всегда deny без сохранения, в обычном
+режиме выбор сохраняется по origin+kind в SQLite (схема v3, таблица
+`permissions`) и применяется молча при повторных запросах. JS-диалоги
+(alert/confirm/prompt/beforeunload) рисуются как баннер с кнопками и вводом,
+Esc/Enter работают, диалоги фоновых вкладок автоматически отменяются.
+
+Сессия: вкладки (url/title/active, до 64) сохраняются в SQLite при каждом
+изменении (fingerprint-трекинг), восстанавливаются при запуске до создания
+браузеров; в `--private` и в browser-smoke сохранение/восстановление отключены.
+`Tabs::restore` возвращает placeholder-вкладки до первой навигации.
+
+Модель MiniLM опционально загружается через `Profile::ensure_embedding_model`
+из Hugging Face по строгому DoH-клиенту: новые `HttpsClient::get_stream`/
+`get_bytes` следуют до трём HTTPS-редиректам (301/302/307/308), отвергают
+plaintext-редиректы, стримят в `sink` с лимитом 512 MiB и таймаутом 300 c.
+Файлы проверяются по точному размеру и SHA-256 (FIPS 180-4, pure Rust —
+поправлен паддинг `finish()`, найден тестом на эталонных векторах) и
+записываются атомарно (`.part` → rename) в кэш профиля.
+
+Релиз: `--release [DIR]` собирает самодостаточный каталог — бинарник с
+переписанным на `$ORIGIN` ELF-runpath (patchelf не нужен), `libcef.so`, полная
+transitive-замыкание Chromium-компонентных `.so` через `ldd`, ANGLE/Vulkan
+библиотеки, `icudtl.dat`, `resources.pak`, `chrome_*_percent.pak`, snapshot-блобы,
+`locales/`, SwiftShader с ICD и `ioncore.desktop`. Бандл проверен аппаратным
+browser-smoke из каталога.
+
+Проверки: `cargo fmt --all -- --check` чист; clippy `-D warnings` чист для
+workspace и `--features cef-shell`; `cargo test --workspace --offline --locked`
+(включая новые тесты redirect/streaming `get_stream`, `Tabs::restore`,
+overlay hit-test) и `cargo test -p ioncore --features cef-shell` проходят;
+аппаратный smoke и smoke из релизного бандла пройдены.
+
+Ограничения этапа 6: DevTools frontend без bundled-ресурсов грузится с
+`chrome-devtools-frontend.appspot.com` (без сети доступен только статус
+ошибки); сохранение решений о разрешениях привязано к origin, а не к точному
+permission-запросу; восстановление сессии создаёт placeholder-вкладки без
+истории навигации.

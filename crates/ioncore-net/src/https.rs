@@ -6,7 +6,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 use tokio_rustls::TlsConnector;
@@ -18,8 +18,12 @@ const MAX_ENDPOINT_BYTES: usize = 2048;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Absolute cap for streamed GET downloads; callers may choose a lower limit.
+const MAX_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 pub struct HttpsClient {
@@ -125,6 +129,7 @@ struct ResponseHead {
     status: u16,
     content_length: Option<usize>,
     chunked: bool,
+    location: Option<String>,
 }
 
 fn parse_head(bytes: &[u8]) -> Result<ResponseHead, NetError> {
@@ -145,6 +150,7 @@ fn parse_head(bytes: &[u8]) -> Result<ResponseHead, NetError> {
         .ok_or_else(|| NetError::Http("invalid HTTP status".into()))?;
     let mut content_length = None;
     let mut chunked = false;
+    let mut location = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -166,6 +172,9 @@ fn parse_head(bytes: &[u8]) -> Result<ResponseHead, NetError> {
                     .split(',')
                     .any(|token| token.trim().eq_ignore_ascii_case("chunked"));
             }
+            "location" if value.len() <= MAX_ENDPOINT_BYTES => {
+                location = Some(value.to_owned());
+            }
             _ => {}
         }
     }
@@ -178,6 +187,7 @@ fn parse_head(bytes: &[u8]) -> Result<ResponseHead, NetError> {
         status,
         content_length,
         chunked,
+        location,
     })
 }
 
@@ -235,10 +245,19 @@ fn parse_chunk(data: &[u8]) -> Result<ChunkState, NetError> {
     })
 }
 
-async fn read_response<S: AsyncRead + Unpin>(
+fn build_get_request(endpoint: &Endpoint) -> Vec<u8> {
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ioncore/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        endpoint.path, endpoint.host_header
+    )
+    .into_bytes()
+}
+
+/// Reads the response head and any body bytes that arrived with it. No status
+/// validation: redirect handling and streaming decide what is acceptable.
+async fn fetch_head<S: AsyncRead + Unpin>(
     stream: &mut S,
-    max_response: usize,
-) -> Result<Vec<u8>, NetError> {
+) -> Result<(ResponseHead, Vec<u8>), NetError> {
     let mut raw = Vec::new();
     let head_len;
     loop {
@@ -257,48 +276,70 @@ async fn read_response<S: AsyncRead + Unpin>(
         raw.extend_from_slice(&chunk[..read]);
     }
     let head = parse_head(&raw[..head_len])?;
-    if !(200..=299).contains(&head.status) {
-        return Err(NetError::Http(format!(
-            "endpoint returned HTTP status {}",
-            head.status
-        )));
+    Ok((head, raw.split_off(head_len + 4)))
+}
+
+fn emit(
+    sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    total: &mut u64,
+    max_response: usize,
+    data: &[u8],
+) -> Result<(), NetError> {
+    if data.is_empty() {
+        return Ok(());
     }
-    let mut body = raw.split_off(head_len + 4);
+    *total += data.len() as u64;
+    if *total > max_response as u64 {
+        return Err(NetError::Http("response exceeds limit".into()));
+    }
+    sink(data).map_err(|_| NetError::Http("response sink failed".into()))
+}
+
+/// Streams a 2xx body to `sink` and returns the byte count. Content-Length,
+/// chunked and EOF-delimited bodies are all bounded by `max_response`.
+async fn stream_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    head: &ResponseHead,
+    prefix: Vec<u8>,
+    max_response: usize,
+    sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<u64, NetError> {
+    let mut total: u64 = 0;
     if let Some(length) = head.content_length {
-        if length > max_response {
-            return Err(NetError::Http("response exceeds limit".into()));
-        }
-        while body.len() < length {
-            let mut chunk = [0u8; 4096];
+        let taken = prefix.len().min(length);
+        emit(sink, &mut total, max_response, &prefix[..taken])?;
+        let mut remaining = length - taken;
+        while remaining > 0 {
+            let mut chunk = [0u8; 16384];
             let read = stream.read(&mut chunk).await?;
             if read == 0 {
                 return Err(NetError::Http("connection closed before body".into()));
             }
-            body.extend_from_slice(&chunk[..read]);
-            if body.len() > max_response {
-                return Err(NetError::Http("response exceeds limit".into()));
-            }
+            let take = (read as usize).min(remaining);
+            emit(sink, &mut total, max_response, &chunk[..take])?;
+            remaining -= take;
         }
-        body.truncate(length);
-        return Ok(body);
+        return Ok(total);
     }
     if head.chunked {
+        let mut buffer = prefix;
         let mut cursor = 0usize;
-        let mut out = Vec::new();
         loop {
-            match parse_chunk(&body[cursor..])? {
+            match parse_chunk(&buffer[cursor..])? {
                 ChunkState::NeedMore => {
-                    if body.len() - cursor > max_response + 64 * 1024 {
+                    if buffer.len() - cursor > max_response + 64 * 1024 {
                         return Err(NetError::Http("chunked response exceeds limit".into()));
                     }
-                    let mut chunk = [0u8; 4096];
+                    buffer.drain(..cursor);
+                    cursor = 0;
+                    let mut chunk = [0u8; 16384];
                     let read = stream.read(&mut chunk).await?;
                     if read == 0 {
                         return Err(NetError::Http(
                             "connection closed inside chunked body".into(),
                         ));
                     }
-                    body.extend_from_slice(&chunk[..read]);
+                    buffer.extend_from_slice(&chunk[..read]);
                 }
                 ChunkState::Chunk {
                     consumed,
@@ -307,25 +348,44 @@ async fn read_response<S: AsyncRead + Unpin>(
                 } => {
                     cursor += consumed;
                     if last {
-                        return Ok(out);
+                        return Ok(total);
                     }
-                    if out.len() + data.len() > max_response {
-                        return Err(NetError::Http("response exceeds limit".into()));
-                    }
-                    out.extend_from_slice(&data);
+                    emit(sink, &mut total, max_response, &data)?;
                 }
             }
         }
     }
-    while body.len() <= max_response {
-        let mut chunk = [0u8; 4096];
+    emit(sink, &mut total, max_response, &prefix)?;
+    loop {
+        let mut chunk = [0u8; 16384];
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
-            return Ok(body);
+            return Ok(total);
         }
-        body.extend_from_slice(&chunk[..read]);
+        emit(sink, &mut total, max_response, &chunk[..read])?;
     }
-    Err(NetError::Http("response exceeds limit".into()))
+}
+
+async fn read_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_response: usize,
+) -> Result<Vec<u8>, NetError> {
+    let (head, body) = fetch_head(stream).await?;
+    if !(200..=299).contains(&head.status) {
+        return Err(NetError::Http(format!(
+            "endpoint returned HTTP status {}",
+            head.status
+        )));
+    }
+    let mut collected = Vec::new();
+    {
+        let mut sink = |data: &[u8]| -> std::io::Result<()> {
+            collected.extend_from_slice(data);
+            Ok(())
+        };
+        stream_body(stream, &head, body, max_response, &mut sink).await?;
+    }
+    Ok(collected)
 }
 
 impl HttpsClient {
@@ -415,6 +475,159 @@ impl HttpsClient {
         )
         .await
         .map_err(|_| NetError::Http("request timed out".into()))?
+    }
+
+    async fn get_once(
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        endpoint: &Endpoint,
+    ) -> Result<(ResponseHead, Vec<u8>), NetError> {
+        let request = build_get_request(endpoint);
+        stream.write_all(&request).await?;
+        stream.flush().await?;
+        fetch_head(stream).await
+    }
+
+    async fn connect(
+        &self,
+        endpoint: &Endpoint,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, NetError> {
+        let addresses = self.resolver.lookup(&endpoint.host).await?;
+        let mut last_error = None;
+        let mut stream = None;
+        for address in addresses {
+            let destination = SocketAddr::new(address, endpoint.port);
+            if let Err(error) = EgressPolicy::check(destination) {
+                last_error = Some(error);
+                continue;
+            }
+            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(destination)).await {
+                Ok(Ok(connection)) => {
+                    stream = Some(connection);
+                    break;
+                }
+                Ok(Err(error)) => last_error = Some(NetError::Io(error)),
+                Err(_) => last_error = Some(NetError::Http("TCP connect timed out".into())),
+            }
+        }
+        let Some(stream) = stream else {
+            return Err(last_error.unwrap_or(NetError::NoAddresses));
+        };
+        let server_name = ServerName::try_from(endpoint.host.clone())
+            .map_err(|_| NetError::Url("endpoint host is not a valid TLS name"))?;
+        let connector = TlsConnector::from(self.tls.clone());
+        connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|error| NetError::Tls(error.to_string()))
+    }
+
+    /// GET a resource and stream the 2xx body into `sink`, returning the byte
+    /// count. Up to three HTTPS redirects are followed; everything stays on
+    /// DoH-resolved, certificate-verified TLS connections without plaintext
+    /// fallback. `max_response` bounds the total streamed bytes.
+    pub async fn get_stream(
+        &self,
+        endpoint: &str,
+        max_response: usize,
+        sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<u64, NetError> {
+        if !(1..=MAX_DOWNLOAD_BYTES).contains(&max_response) {
+            return Err(NetError::Http("response limit is out of bounds".into()));
+        }
+        tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
+            let mut target = parse_endpoint(endpoint)?;
+            for _ in 0..=MAX_REDIRECTS {
+                let mut tls = self.connect(&target).await?;
+                let (head, prefix) = Self::get_once(&mut tls, &target).await?;
+                if (300..400).contains(&head.status) {
+                    let Some(location) = head.location.as_deref() else {
+                        return Err(NetError::Http("redirect without Location".into()));
+                    };
+                    if head.status != 301
+                        && head.status != 302
+                        && head.status != 307
+                        && head.status != 308
+                    {
+                        return Err(NetError::Http(format!(
+                            "endpoint returned HTTP status {}",
+                            head.status
+                        )));
+                    }
+                    let absolute = resolve_redirect(&target, location)?;
+                    target = parse_endpoint(&absolute)?;
+                    continue;
+                }
+                if !(200..=299).contains(&head.status) {
+                    return Err(NetError::Http(format!(
+                        "endpoint returned HTTP status {}",
+                        head.status
+                    )));
+                }
+                return stream_body(&mut tls, &head, prefix, max_response, sink).await;
+            }
+            Err(NetError::Http("too many redirects".into()))
+        })
+        .await
+        .map_err(|_| NetError::Http("download timed out".into()))?
+    }
+
+    /// GET a small resource into memory with the same strictness as
+    /// [`HttpsClient::get_stream`].
+    pub async fn get_bytes(
+        &self,
+        endpoint: &str,
+        max_response: usize,
+    ) -> Result<Vec<u8>, NetError> {
+        let mut collected = Vec::new();
+        {
+            let mut sink = |data: &[u8]| -> std::io::Result<()> {
+                collected.extend_from_slice(data);
+                Ok(())
+            };
+            self.get_stream(endpoint, max_response, &mut sink).await?;
+        }
+        Ok(collected)
+    }
+}
+
+fn resolve_redirect(current: &Endpoint, location: &str) -> Result<String, NetError> {
+    if location.len() > MAX_ENDPOINT_BYTES || location.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(NetError::Url(
+            "redirect location is too long or has control bytes",
+        ));
+    }
+    if location.starts_with("https://") {
+        return Ok(location.to_owned());
+    }
+    if location.starts_with("http://") || location.starts_with("//") {
+        return Err(NetError::Url("redirects to plaintext HTTP are rejected"));
+    }
+    if let Some(path) = location.strip_prefix('/') {
+        return Ok(format!(
+            "https://{}{}",
+            current.host_header,
+            path_prefix(path)
+        ));
+    }
+    // Relative reference: resolve against the directory of the current path.
+    let directory = current
+        .path
+        .split_once('?')
+        .map_or(current.path.as_str(), |(path, _)| path);
+    let directory = directory.rsplit_once('/').map_or("/", |(base, _)| base);
+    let directory = if directory.is_empty() { "/" } else { directory };
+    Ok(format!(
+        "https://{}{}/{}",
+        current.host_header, directory, location
+    ))
+}
+
+fn path_prefix(path: &str) -> String {
+    let path = path.split_once('?').map_or(path, |(clean, _)| clean);
+    if path.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{path}")
     }
 }
 
@@ -696,6 +909,277 @@ mod tests {
             Err(NetError::Http(_))
         ));
         writer.await??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod get_tests {
+    use super::*;
+    use hickory_resolver::proto::{
+        op::Message,
+        rr::{RData, Record, RecordType},
+    };
+    use rustls::{RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_rustls::{TlsAcceptor, rustls::ClientConfig};
+
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    #[test]
+    fn redirects_stay_https_and_bounded() -> Result<(), Error> {
+        let current = parse_endpoint("https://cdn.test/models/all/?dl=1")?;
+        assert_eq!(
+            resolve_redirect(&current, "https://files.test/m.bin")?,
+            "https://files.test/m.bin"
+        );
+        assert_eq!(
+            resolve_redirect(&current, "/files/m.bin")?,
+            "https://cdn.test/files/m.bin"
+        );
+        assert_eq!(
+            resolve_redirect(&current, "m.bin")?,
+            "https://cdn.test/models/all/m.bin"
+        );
+        for rejected in ["http://files.test/m.bin", "//files.test/m.bin"] {
+            assert!(matches!(
+                resolve_redirect(&current, rejected),
+                Err(NetError::Url(_))
+            ));
+        }
+        assert!(matches!(
+            resolve_redirect(&current, "bad\r\nlocation"),
+            Err(NetError::Url(_))
+        ));
+        Ok(())
+    }
+
+    async fn doh_resolver(
+        name: &str,
+        lookup_ip: IpAddr,
+    ) -> Result<(DohResolver, tokio::task::JoinHandle<()>), Error> {
+        use hickory_resolver::TlsConfig;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let identity = rcgen::generate_simple_self_signed(vec![name.to_owned()])?;
+        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+        let certificate = identity.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone())?;
+        let provider = TlsConfig::new()?.config.crypto_provider().clone();
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())?;
+        let tls = TlsAcceptor::from(Arc::new(server));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = tls.accept(socket).await else {
+                        return;
+                    };
+                    let mut conn = match h2::server::handshake(stream).await {
+                        Ok(conn) => conn,
+                        Err(_) => return,
+                    };
+                    while let Some(Ok((request, mut reply))) = conn.accept().await {
+                        let mut body = request.into_body();
+                        let mut data = Vec::new();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            data.extend_from_slice(&chunk);
+                        }
+                        let Ok(request) = Message::from_vec(&data) else {
+                            continue;
+                        };
+                        let Some(query) = request.queries.first() else {
+                            continue;
+                        };
+                        let mut response =
+                            Message::response(request.metadata.id, request.metadata.op_code);
+                        response.metadata.recursion_available = true;
+                        response.add_query(query.clone());
+                        if query.query_type == RecordType::A {
+                            response.add_answer(Record::from_rdata(
+                                query.name.clone(),
+                                60,
+                                RData::from(lookup_ip),
+                            ));
+                        }
+                        let Some(headers) = http::Response::builder()
+                            .header("content-type", "application/dns-message")
+                            .body(())
+                            .ok()
+                        else {
+                            return;
+                        };
+                        let Ok(mut send) = reply.send_response(headers, false) else {
+                            return;
+                        };
+                        let encoded = match response.to_vec() {
+                            Ok(encoded) => encoded,
+                            Err(_) => return,
+                        };
+                        let _ = send.send_data(bytes::Bytes::from(encoded), true);
+                    }
+                });
+            }
+        });
+        let endpoint = crate::DohEndpoint::new(name, vec![addr.ip()])?;
+        let provider = TlsConfig::new()?.config.crypto_provider().clone();
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let resolver = DohResolver::build(
+            DohResolver::builder(endpoint, addr.port()).with_tls_config(client),
+        )?;
+        Ok((resolver, task))
+    }
+
+    async fn serve_gets(
+        listener: TcpListener,
+        tls: TlsAcceptor,
+        requests: usize,
+        handler: impl Fn(String) -> String + Send + 'static,
+    ) -> Result<(), Error> {
+        for _ in 0..requests {
+            let (socket, _) = listener.accept().await?;
+            let mut stream = tls.accept(socket).await?;
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = stream.read(&mut chunk).await?;
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8(request)?;
+            let path = head
+                .split_whitespace()
+                .nth(1)
+                .ok_or("missing request path")?
+                .to_owned();
+            let response = handler(path);
+            stream.write_all(response.as_bytes()).await?;
+            stream.flush().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streams_get_through_https_redirect() -> Result<(), Error> {
+        let (resolver, doh_task) =
+            doh_resolver("resolver.test", Ipv4Addr::LOCALHOST.into()).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let identity = rcgen::generate_simple_self_signed(vec!["cdn.test".to_owned()])?;
+        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+        let certificate = identity.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone())?;
+        let provider = hickory_resolver::TlsConfig::new()?
+            .config
+            .crypto_provider()
+            .clone();
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())?;
+        let tls = TlsAcceptor::from(Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            serve_gets(listener, tls, 2, move |path| {
+                if path.starts_with("/model") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://cdn.test:{port}/files/model.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world"
+                        .to_owned()
+                }
+            })
+            .await
+        });
+        let client = HttpsClient::with_roots(resolver, roots)?;
+        let mut received = Vec::new();
+        let count = client
+            .get_stream(
+                &format!("https://cdn.test:{port}/model"),
+                1024,
+                &mut |data| {
+                    received.extend_from_slice(data);
+                    Ok(())
+                },
+            )
+            .await?;
+        assert_eq!(count, 11);
+        assert_eq!(received, b"hello world");
+        server.await??;
+        doh_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_rejects_plaintext_redirect_and_http_error() -> Result<(), Error> {
+        let (resolver, doh_task) =
+            doh_resolver("resolver.test", Ipv4Addr::LOCALHOST.into()).await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let identity = rcgen::generate_simple_self_signed(vec!["cdn.test".to_owned()])?;
+        let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+        let certificate = identity.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone())?;
+        let provider = hickory_resolver::TlsConfig::new()?
+            .config
+            .crypto_provider()
+            .clone();
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())?;
+        let tls = TlsAcceptor::from(Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            serve_gets(listener, tls, 3, move |path| {
+                if path.starts_with("/plain") {
+                    "HTTP/1.1 302 Found\r\nLocation: http://cdn.test/files/model.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else if path.starts_with("/error") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                }
+            })
+            .await
+        });
+        let client = HttpsClient::with_roots(resolver, roots)?;
+        let mut sink = |_: &[u8]| -> std::io::Result<()> { Ok(()) };
+        assert!(matches!(
+            client
+                .get_stream(&format!("https://cdn.test:{port}/plain"), 1024, &mut sink)
+                .await,
+            Err(NetError::Url(_))
+        ));
+        assert!(matches!(
+            client
+                .get_stream(&format!("https://cdn.test:{port}/error"), 1024, &mut sink)
+                .await,
+            Err(NetError::Http(_))
+        ));
+        assert!(matches!(
+            client
+                .get_stream(&format!("https://cdn.test:{port}/noloc"), 1024, &mut sink)
+                .await,
+            Err(NetError::Http(_))
+        ));
+        server.abort();
+        doh_task.abort();
         Ok(())
     }
 }

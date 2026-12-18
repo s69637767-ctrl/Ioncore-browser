@@ -341,6 +341,15 @@ fn key_text_units(text: &str) -> Option<Vec<u16>> {
     )
 }
 
+/// Right-docked page AI panel state (Alt+A).
+struct PageAiPanel {
+    mode: u8,
+    question: Editor,
+    page_text: Option<String>,
+    answer: String,
+    pending_seq: Option<u64>,
+}
+
 /// One entry of the shell-drawn page context menu.
 #[derive(Debug, Clone)]
 enum ContextAction {
@@ -438,6 +447,8 @@ pub struct Shell {
     context: Option<ContextMenuState>,
     fullscreen: bool,
     fullscreen_request: Option<bool>,
+    page_ai: Option<PageAiPanel>,
+    page_ai_seq: u64,
 }
 
 impl Shell {
@@ -522,6 +533,8 @@ impl Shell {
             context: None,
             fullscreen: false,
             fullscreen_request: None,
+            page_ai: None,
+            page_ai_seq: 0,
         })
     }
 
@@ -636,6 +649,14 @@ impl Shell {
                     .as_ref()
                     .map_or((0.0, 0.0), |menu| (menu.x, menu.y)),
                 fullscreen: self.fullscreen,
+                page_ai: self.page_ai.as_ref().map(|panel| ui::PageAiView {
+                    mode: panel.mode,
+                    editing: Some((panel.question.text.as_str(), panel.question.cursor)),
+                    pending: panel.pending_seq.is_some(),
+                    answer: panel.answer.as_str(),
+                    has_text: panel.page_text.is_some(),
+                    private: self.storage.is_private(),
+                }),
             };
             let scene = Arc::new(ui::build(self.width, self.height, &self.atlas, &state));
             if sender.try_send(Command::Ui(Some(scene))).is_ok() {
@@ -780,6 +801,173 @@ impl Shell {
             format!("Filtering disabled for {host}")
         });
         self.ui_dirty = true;
+    }
+
+    fn toggle_page_ai(&mut self) {
+        if self.panel == Panel::PageAi {
+            self.panel = Panel::None;
+            self.editor = None;
+            self.page_ai = None;
+            self.ui_dirty = true;
+            return;
+        }
+        self.panel = Panel::PageAi;
+        self.editor = Some(Editor::new(""));
+        self.page_ai = Some(PageAiPanel {
+            mode: 0,
+            question: Editor::new(""),
+            page_text: None,
+            answer: String::new(),
+            pending_seq: None,
+        });
+        if let Some(tag) = self.tabs.active_id() {
+            cef::request_text(tag);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn submit_page_ai(&mut self) -> Result<(), String> {
+        let Some(panel) = self.page_ai.as_mut() else {
+            return Ok(());
+        };
+        if panel.pending_seq.is_some() {
+            return Ok(());
+        }
+        let Some(page_text) = panel.page_text.clone() else {
+            if let Some(tag) = self.tabs.active_id() {
+                cef::request_text(tag);
+            }
+            self.set_status("Page text is still loading");
+            return Ok(());
+        };
+        let question = panel.question.text.trim().to_owned();
+        let title = self
+            .tabs
+            .active()
+            .map(|tab| tab.title.clone())
+            .unwrap_or_default();
+        self.page_ai_seq = self.page_ai_seq.wrapping_add(1);
+        let seq = self.page_ai_seq;
+        panel.pending_seq = Some(seq);
+        if !self
+            .storage
+            .page_ai(seq, panel.mode, title, page_text, question)
+        {
+            if let Some(panel) = self.page_ai.as_mut() {
+                panel.pending_seq = None;
+            }
+            self.set_status("AI page request could not be queued");
+        }
+        self.ui_dirty = true;
+        Ok(())
+    }
+
+    fn print_active_pdf(&mut self) {
+        let Some(tag) = self.tabs.active_id() else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|delta| delta.as_secs())
+            .unwrap_or_default();
+        let path = downloads_directory().join(format!("ioncore-page-{stamp}.pdf"));
+        let Some(path_text) = path.to_str().map(str::to_owned) else {
+            self.set_status("PDF path is not valid UTF-8");
+            return;
+        };
+        if cef::print_pdf(tag, &path_text) {
+            self.set_status(format!("Printing to {}", path.display()));
+        } else {
+            self.set_status("PDF printing failed to start");
+        }
+    }
+
+    fn capture_active_png(&mut self) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|delta| delta.as_secs())
+            .unwrap_or_default();
+        let path = downloads_directory().join(format!("ioncore-shot-{stamp}.png"));
+        if self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(Command::CapturePage { path }).is_ok())
+        {
+            self.set_status("Capturing page screenshot...");
+        } else {
+            self.set_status("Screenshot capture is unavailable");
+        }
+    }
+
+    pub fn on_capture_done(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(path) => {
+                let id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|delta| delta.as_nanos() as u64)
+                    .unwrap_or_default();
+                self.downloads.push(DownloadStatus {
+                    id,
+                    path: path.clone(),
+                    state: 1,
+                    total: 0,
+                    received: 0,
+                });
+                self.set_status(format!("Screenshot saved: {path}"));
+            }
+            Err(error) => {
+                self.set_status(format!("Screenshot failed: {error}"));
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn clear_site_data(&mut self) {
+        let Some((tag, url)) = self.tabs.active().map(|tab| (tab.id, tab.url.clone())) else {
+            return;
+        };
+        if cef::clear_site(tag, &url) {
+            self.set_status("Clearing cookies for this site...");
+        } else {
+            self.set_status("Clearing site data failed");
+        }
+        self.ui_dirty = true;
+    }
+
+    fn page_ai_key(&mut self, event: &KeyEvent, named: Option<NamedKey>) -> Result<(), String> {
+        if event.state != ElementState::Pressed {
+            return Ok(());
+        }
+        if named == Some(NamedKey::Enter) {
+            return self.submit_page_ai();
+        }
+        let mut edited = false;
+        if let Some(panel) = self.page_ai.as_mut() {
+            match named {
+                Some(NamedKey::Backspace) => {
+                    panel.question.backspace();
+                    edited = true;
+                }
+                Some(NamedKey::ArrowLeft) => {
+                    panel.question.left();
+                    edited = true;
+                }
+                Some(NamedKey::ArrowRight) => {
+                    panel.question.right();
+                    edited = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(text) = event.text.as_ref()
+            && let Some(panel) = self.page_ai.as_mut()
+            && named.is_none()
+        {
+            panel.question.insert_text(text);
+            edited = true;
+        }
+        self.ui_dirty = edited;
+        Ok(())
     }
 
     fn close_context(&mut self) {
@@ -1323,6 +1511,10 @@ impl Shell {
             self.panel = panel;
             if panel != Panel::Ai {
                 self.ai_editor = None;
+            }
+            if panel != Panel::PageAi {
+                self.page_ai = None;
+                self.editor = None;
             }
             if panel == Panel::History || panel == Panel::Bookmarks {
                 self.refresh_lists();
@@ -1901,6 +2093,14 @@ impl Shell {
                         self.toggle_pin_active();
                         return Ok(());
                     }
+                    KeyCode::KeyP => {
+                        self.print_active_pdf();
+                        return Ok(());
+                    }
+                    KeyCode::KeyS if shift => {
+                        self.capture_active_png();
+                        return Ok(());
+                    }
                     KeyCode::KeyF => {
                         self.open_find();
                         return Ok(());
@@ -1971,6 +2171,10 @@ impl Shell {
                         self.forward_active();
                         return Ok(());
                     }
+                    KeyCode::KeyA => {
+                        self.toggle_page_ai();
+                        return Ok(());
+                    }
                     _ => {}
                 }
             }
@@ -2001,6 +2205,11 @@ impl Shell {
                 }
                 if self.editor.is_some() {
                     self.cancel_editor();
+                } else if self.page_ai.is_some() {
+                    self.panel = Panel::None;
+                    self.page_ai = None;
+                    self.editor = None;
+                    self.ui_dirty = true;
                 } else if self.ai_editor.is_some() {
                     self.ai_editor = None;
                     self.ui_dirty = true;
@@ -2027,6 +2236,9 @@ impl Shell {
         }
         if self.editor.is_some() {
             return self.editor_key(event, named, ctrl, alt);
+        }
+        if self.page_ai.is_some() {
+            return self.page_ai_key(event, named);
         }
         if self.ai_editor.is_some() {
             return self.ai_editor_key(event, named, ctrl, alt);
@@ -2087,6 +2299,11 @@ impl Shell {
             x,
             y,
         ) {
+            return hit;
+        }
+        if self.panel == Panel::PageAi
+            && let Some(hit) = ui::page_ai_hit_test(self.width, self.height, x, y)
+        {
             return hit;
         }
         if self.panel != Panel::None
@@ -2257,6 +2474,24 @@ impl Shell {
                     Hit::ToggleFilter => {
                         self.toggle_filter_for_active();
                         return Ok(());
+                    }
+                    Hit::ClearSite => {
+                        self.clear_site_data();
+                        return Ok(());
+                    }
+                    Hit::PageAiPrompt => {
+                        self.ui_dirty = true;
+                        return Ok(());
+                    }
+                    Hit::PageAiMode(mode) => {
+                        if let Some(panel) = self.page_ai.as_mut() {
+                            panel.mode = mode;
+                        }
+                        self.ui_dirty = true;
+                        return Ok(());
+                    }
+                    Hit::PageAiSubmit => {
+                        return self.submit_page_ai();
                     }
                     Hit::ContextItem(index) => {
                         return self.run_context_action(index);
@@ -2628,6 +2863,32 @@ impl Shell {
                         self.set_status(format!("Filter exception not saved: {error}"));
                     } else {
                         let _ = (host, allowed);
+                    }
+                }
+                StorageEvent::AiSettingsLoaded { result } => match result {
+                    Ok(rows) if !rows.is_empty() => {
+                        self.set_status("AI endpoint settings loaded");
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "AI settings not loaded");
+                    }
+                },
+                StorageEvent::AiSettingsSaved { result } => {
+                    if let Err(error) = result {
+                        self.set_status(format!("AI setting not saved: {error}"));
+                    }
+                }
+                StorageEvent::PageAiDone { seq, result } => {
+                    if let Some(panel) = self.page_ai.as_mut()
+                        && panel.pending_seq == Some(seq)
+                    {
+                        panel.pending_seq = None;
+                        panel.answer = match result {
+                            Ok(answer) => answer,
+                            Err(error) => format!("AI error: {error}"),
+                        };
+                        self.ui_dirty = true;
                     }
                 }
                 StorageEvent::HistoryCleared { result } => match result {
@@ -3048,6 +3309,28 @@ impl Shell {
                 BridgeEvent::Fullscreen { tag, fullscreen } => {
                     if self.tabs.active_id() == Some(tag) {
                         self.toggle_fullscreen(Some(fullscreen));
+                    }
+                }
+                BridgeEvent::PdfDone { tag: _, ok } => {
+                    self.set_status(if ok {
+                        "PDF saved to Downloads".to_owned()
+                    } else {
+                        "PDF printing failed".to_owned()
+                    });
+                }
+                BridgeEvent::SiteCleared { tag: _, ok } => {
+                    self.set_status(if ok {
+                        "Cookies cleared for this site".to_owned()
+                    } else {
+                        "Site cookies could not be cleared".to_owned()
+                    });
+                }
+                BridgeEvent::PageText { tag, text } => {
+                    if self.tabs.active_id() == Some(tag)
+                        && let Some(panel) = self.page_ai.as_mut()
+                    {
+                        panel.page_text = Some(text);
+                        self.ui_dirty = true;
                     }
                 }
                 BridgeEvent::FindResult { tag, count, active } => {

@@ -451,3 +451,39 @@ cef-shell тесты проходят; аппаратный smoke и smoke из 
 Ограничения этапа 8: список блокировки зашит в бинарник (без автообновления),
 mute-состояние синхронизируется только по событиям CEF, сохранение изображения
 полагается на download-пайплайн страницы.
+
+## Этап 9 — AI-панель страницы, PDF/PNG-экспорт, данные сайта
+
+Этап 9 завершён. Боковая AI-панель (`Alt+A`, правый док): текст активной
+страницы извлекается через `CefFrame::GetText` (`CefStringVisitor`, обрезка до
+64 КиБ в C++), режимы Summarize/Translate/Ask собирают chat-completions запрос
+(`shell::ai::build_page_request` — системный промпт по режиму, контекст
+обрезается по границе символа, максимум 12 000 символов * 4 байта) и идут
+через строгий DoH HTTPS-клиент в storage-потоке. Настройки эндпоинта/модели/
+токена хранятся в профиле (SQLite, схема v6, таблица `ai_settings`; `resolve`
+даёт приоритет профилю, затем `IONCORE_AI_*`, только https://); в `--private`
+настройки не читаются и не сохраняются. Ответ модели показывается в панели.
+
+Печать в PDF (`Ctrl+P`): `CefBrowserHost::PrintToPDF` c `ShellPrintHandler`
+(A4, фон включён) и `ShellPdfCallback` -> `on_pdf_result`; PNG-скриншот
+(`Ctrl+Shift+S`): render-воркер копирует активный OSR-кадр в staging-буфер
+(`copy_texture_to_buffer` + readback), собственный зависимый-free PNG-энкодер
+(`ioncore-render::png`, zlib stored-блоки, CRC32/Adler32) пишет файл в
+`~/Downloads`; оба попадают в список загрузок.
+
+Данные сайта: чип «clear» рядом со счётчиком блокировщика удаляет cookies
+домена активной вкладки (`CefCookieManager::DeleteCookies` на IO-потоке через
+`CefTask` + `FlushStore`); `--private` продолжает использовать временный
+in-memory cache-каталог (`ioncore-cef-private-PID`), ничего не пишется на диск.
+
+Проверки: fmt, clippy `-D warnings` (workspace и cef-shell) чисты; новые
+тесты: `ai_settings` round-trip и v6-миграция, обрезка/схлопывание текста
+страницы, сборка запросов по режимам, парсинг строк настроек и `resolve`,
+восстановление настроек из строк БД, PNG round-trip (stored-zlib), отклонение
+плохих буферов, BGRA->RGB; `cargo test --workspace` и cef-shell тесты
+проходят; аппаратный smoke и smoke из `--release` бандла пройдены
+(paints 2, leases completed 2, unused 0, quarantined 0).
+
+Ограничения этапа 9: ответ AI рендерится по словам без переноса строк,
+скриншот захватывает только текущий кадр страницы (без chrome), PDF/скачивание
+зависят от download-пайплайна CEF.

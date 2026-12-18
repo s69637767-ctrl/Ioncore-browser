@@ -14,6 +14,7 @@ use crate::{
     gpu::{self, Fault, Gpu},
     lease::FrameGate,
     native::{CopyReaper, NativeFrame, PendingCopy},
+    png,
     recovery::{Action, Extent, Recovery},
 };
 
@@ -43,16 +44,29 @@ pub enum Command {
     DiagnoseSurfaceLoss {
         outdated: bool,
     },
+    /// Capture the next presented OSR page frame into |path| as PNG.
+    CapturePage {
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug)]
 pub enum Event {
     Initialized,
-    ImportEpoch { device_epoch: u64 },
-    Recovered { generation: u64 },
-    Presented { extent: Extent, generation: u64 },
+    ImportEpoch {
+        device_epoch: u64,
+    },
+    Recovered {
+        generation: u64,
+    },
+    Presented {
+        extent: Extent,
+        generation: u64,
+    },
     Failed(String),
     Stopped,
+    /// Page PNG capture finished; `Ok(path)` on success.
+    CaptureDone(Result<String, String>),
 }
 
 /// UI endpoint: bounded sends and atomic shutdown, without GPU waits. Resize
@@ -261,6 +275,7 @@ async fn run(
     let mut solid_buffer: Option<DynamicBuffer> = None;
     let mut text_buffer: Option<DynamicBuffer> = None;
     let mut redraw = true;
+    let mut capture: Option<std::path::PathBuf> = None;
     let _ = events.try_send(Event::Initialized);
     let _ = events.try_send(Event::ImportEpoch {
         device_epoch: gate.epoch(),
@@ -275,6 +290,10 @@ async fn run(
             Ok(Command::Redraw) => redraw = true,
             Ok(Command::Frame(frame)) => {
                 accept_frame(frame, &gpu, &reaper, &mut gate, &mut pending)
+            }
+            Ok(Command::CapturePage { path }) => {
+                capture = Some(path);
+                redraw = true;
             }
             Ok(Command::BeginFrameSession {
                 session,
@@ -329,6 +348,10 @@ async fn run(
                 Ok(Command::Redraw) => redraw = true,
                 Ok(Command::Frame(frame)) => {
                     accept_frame(frame, &gpu, &reaper, &mut gate, &mut pending)
+                }
+                Ok(Command::CapturePage { path }) => {
+                    capture = Some(path);
+                    redraw = true;
                 }
                 Ok(Command::BeginFrameSession {
                     session,
@@ -551,7 +574,46 @@ async fn run(
                 _ => None,
             };
             compositor.encode_scene(&mut encoder, &view, binding.as_ref(), solids, texts);
+            let mut capture_copy: Option<(wgpu::Buffer, wgpu::Extent3d)> = None;
+            if let (Some(_), Some(texture)) = (capture.as_ref(), source.as_ref()) {
+                let size = texture.size();
+                if size.width > 0 && size.height > 0 {
+                    let bytes_per_row = (size.width * 4).div_ceil(256) * 256;
+                    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        size: u64::from(bytes_per_row) * u64::from(size.height),
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                        label: Some("page capture"),
+                    });
+                    encoder.copy_texture_to_buffer(
+                        texture.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(bytes_per_row),
+                                rows_per_image: Some(size.height),
+                            },
+                        },
+                        size,
+                    );
+                    capture_copy = Some((buffer, size));
+                }
+            }
             gpu.queue.submit([encoder.finish()]);
+            if let Some((buffer, size)) = capture_copy {
+                let path = capture.take().unwrap_or_default();
+                let result = readback_capture(&gpu, &buffer, size)
+                    .and_then(|bgra| {
+                        png::encode_rgb8(size.width, size.height, &png::bgra_to_rgb8(&bgra))
+                    })
+                    .and_then(|bytes| {
+                        std::fs::write(&path, bytes)
+                            .map_err(|error| format!("write {}: {error}", path.display()))
+                    })
+                    .map(|_| path.display().to_string());
+                let _ = events.try_send(Event::CaptureDone(result));
+            }
             let suboptimal = frame.suboptimal;
             if let Some(window) = window.as_ref() {
                 window.pre_present_notify();
@@ -595,4 +657,34 @@ pub async fn probe() -> Result<wgpu::AdapterInfo, RenderError> {
     let gpu = Gpu::request(&instance, None).await?;
     let _pipeline = Compositor::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb).await?;
     Ok(gpu.adapter.get_info())
+}
+
+/// Maps the capture buffer and returns tightly packed BGRA8 pixels.
+fn readback_capture(
+    gpu: &Gpu,
+    buffer: &wgpu::Buffer,
+    size: wgpu::Extent3d,
+) -> Result<Vec<u8>, String> {
+    let bytes_per_row = (size.width * 4).div_ceil(256) * 256;
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |result| {
+        if let Err(error) = result {
+            tracing::warn!(%error, "capture map failed");
+        }
+    });
+    if let Err(error) = gpu.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_secs(5)),
+    }) {
+        return Err(format!("capture poll failed: {error}"));
+    }
+    let view = slice.get_mapped_range();
+    let mut out = Vec::with_capacity(size.width as usize * size.height as usize * 4);
+    for row in 0..size.height as usize {
+        let start = row * bytes_per_row as usize;
+        out.extend_from_slice(&view[start..start + size.width as usize * 4]);
+    }
+    drop(view);
+    buffer.unmap();
+    Ok(out)
 }

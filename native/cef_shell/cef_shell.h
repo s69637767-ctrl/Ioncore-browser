@@ -68,6 +68,13 @@ typedef struct ioncore_cef_callbacks {
   void (*on_audio_state)(uint64_t tag, int playing);
   // The page entered or left HTML5 fullscreen.
   void (*on_fullscreen)(uint64_t tag, int fullscreen);
+  // PrintToPDF finished for this browser: |ok| reports success.
+  void (*on_pdf_result)(uint64_t tag, int ok);
+  // Cookies (and in-memory state) for a site were deleted; |ok| reports that
+  // the deletion was scheduled and acknowledged.
+  void (*on_site_cleared)(uint64_t tag, int ok);
+  // Main-frame text extracted for the AI side panel (may be empty).
+  void (*on_page_text)(uint64_t tag, const char* text);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that
@@ -149,6 +156,12 @@ void ioncore_cef_set_zoom(uint64_t tag, double level);
 double ioncore_cef_get_zoom(uint64_t tag);
 // Mutes or unmutes all audio output for this browser.
 void ioncore_cef_set_audio_muted(uint64_t tag, int mute);
+// Prints the page to a PDF file (A4, backgrounds on).
+void ioncore_cef_print_pdf(uint64_t tag, const char* path);
+// Deletes all cookies for the site of |url| (IO thread) and flushes.
+void ioncore_cef_clear_site(uint64_t tag, const char* url);
+// Extracts the main-frame text and reports it via on_page_text.
+void ioncore_cef_request_text(uint64_t tag);
 
 int ioncore_cef_js_dialog_respond(uint64_t tag, uint64_t dialog_id, int accept,
                                   const char* text);

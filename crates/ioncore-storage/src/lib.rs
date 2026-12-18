@@ -98,7 +98,7 @@ pub struct SessionTab {
     pub active: bool,
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const MAX_SESSION_TABS: usize = 64;
 const MAX_RULE_BYTES: usize = 256 * 1024;
 
@@ -263,6 +263,12 @@ impl Database {
             )?;
             version = 5;
         }
+        if version < 6 {
+            tx.execute_batch(
+                "CREATE TABLE ai_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )?;
+            version = 6;
+        }
         if version != SCHEMA_VERSION {
             return Err(StorageError::Schema);
         }
@@ -388,6 +394,37 @@ impl Database {
                 .execute("DELETE FROM filter_allow WHERE host=?1", params![host])?;
         }
         Ok(())
+    }
+
+    fn set_ai_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        if !matches!(key, "endpoint" | "model" | "key") {
+            return Err(StorageError::Invalid("unknown AI setting key"));
+        }
+        match value {
+            Some(value) => {
+                if value.len() > 2048 {
+                    return Err(StorageError::Invalid("AI setting value too long"));
+                }
+                self.connection.execute(
+                    "INSERT INTO ai_settings(key,value) VALUES(?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![key, value],
+                )?;
+            }
+            None => {
+                self.connection
+                    .execute("DELETE FROM ai_settings WHERE key=?1", params![key])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ai_settings(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .connection
+            .prepare("SELECT key,value FROM ai_settings ORDER BY key")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     fn filter_allow_list(&self) -> Result<Vec<String>> {
@@ -781,6 +818,13 @@ impl Storage {
     }
     pub async fn filter_allow_list(&self) -> Result<Vec<String>> {
         self.call(|db| db.filter_allow_list()).await
+    }
+    pub async fn set_ai_setting(&self, key: String, value: Option<String>) -> Result<()> {
+        self.call(move |db| db.set_ai_setting(&key, value.as_deref()))
+            .await
+    }
+    pub async fn ai_settings(&self) -> Result<Vec<(String, String)>> {
+        self.call(|db| db.ai_settings()).await
     }
     /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
     /// reported; checkpointing never silently claims a fully flushed database.

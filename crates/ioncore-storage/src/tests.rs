@@ -457,3 +457,33 @@ async fn filter_allow_round_trip_and_v5_migration()
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn ai_settings_round_trip_v6() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("browser.db");
+    let db = Storage::open(path.clone(), 2).await?;
+    db.set_ai_setting("endpoint".into(), Some("https://ai.example/v1".into()))
+        .await?;
+    db.set_ai_setting("model".into(), Some("test-model".into()))
+        .await?;
+    db.set_ai_setting("key".into(), Some("sk-test".into()))
+        .await?;
+    db.set_ai_setting("model".into(), None).await?;
+    assert!(matches!(
+        db.set_ai_setting("evil".into(), Some("x".into())).await,
+        Err(StorageError::Invalid(_))
+    ));
+    let rows = db.ai_settings().await?;
+    assert_eq!(
+        rows,
+        vec![
+            ("endpoint".to_string(), "https://ai.example/v1".to_string()),
+            ("key".to_string(), "sk-test".to_string()),
+        ]
+    );
+    drop(db);
+    let reopened = Storage::open(path, 2).await?;
+    assert_eq!(reopened.ai_settings().await?.len(), 2);
+    Ok(())
+}

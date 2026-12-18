@@ -16,6 +16,7 @@ pub mod compositor;
 pub mod gpu;
 pub mod lease;
 pub mod native;
+pub mod png;
 pub mod recovery;
 pub mod worker;
 

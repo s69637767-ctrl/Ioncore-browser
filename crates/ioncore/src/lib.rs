@@ -242,6 +242,14 @@ impl Profile {
         self.history()?.filter_allow_list().await
     }
 
+    pub async fn set_ai_setting(&self, key: String, value: Option<String>) -> StorageResult<()> {
+        self.history()?.set_ai_setting(key, value).await
+    }
+
+    pub async fn ai_settings(&self) -> StorageResult<Vec<(String, String)>> {
+        self.history()?.ai_settings().await
+    }
+
     pub async fn close(self) -> StorageResult<()> {
         if let Some(storage) = self.storage {
             let checkpoint = storage.checkpoint().await;

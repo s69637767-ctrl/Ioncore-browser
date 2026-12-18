@@ -25,6 +25,11 @@
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_audio_handler.h"
+#include "include/cef_print_handler.h"
+#include "include/cef_task.h"
+#include "include/base/cef_bind.h"
+#include "include/base/cef_callback.h"
+#include "include/wrapper/cef_helpers.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
@@ -447,6 +452,102 @@ class ShellDisplayHandler : public CefDisplayHandler {
   IMPLEMENT_REFCOUNTING(ShellDisplayHandler);
 };
 
+// A4 paper for PrintToPDF on Linux, where CEF has no system print backend.
+class ShellPrintHandler : public CefPrintHandler {
+ public:
+  ShellPrintHandler() = default;
+
+  CefSize GetPdfPaperSize(CefRefPtr<CefBrowser> browser,
+                          int device_units_per_inch) override {
+    (void)browser;
+    // A4: 8.27 x 11.69 inches.
+    return CefSize(static_cast<float>(8.27 * device_units_per_inch),
+                   static_cast<float>(11.69 * device_units_per_inch));
+  }
+
+  void OnPrintStart(CefRefPtr<CefBrowser> browser) override { (void)browser; }
+  void OnPrintSettings(CefRefPtr<CefBrowser> browser,
+                       CefRefPtr<CefPrintSettings> settings,
+                       bool get_defaults) override {
+    (void)browser;
+    (void)settings;
+    (void)get_defaults;
+  }
+  bool OnPrintDialog(CefRefPtr<CefBrowser> browser,
+                     bool has_selection,
+                     CefRefPtr<CefPrintDialogCallback> callback) override {
+    (void)browser;
+    (void)has_selection;
+    callback->Cancel();
+    return false;
+  }
+  bool OnPrintJob(CefRefPtr<CefBrowser> browser,
+                  const CefString& document_name,
+                  const CefString& pdf_file_path,
+                  CefRefPtr<CefPrintJobCallback> callback) override {
+    (void)browser;
+    (void)document_name;
+    (void)pdf_file_path;
+    callback->Continue();
+    return true;
+  }
+  void OnPrintReset(CefRefPtr<CefBrowser> browser) override { (void)browser; }
+
+ private:
+  IMPLEMENT_REFCOUNTING(ShellPrintHandler);
+};
+
+// Reports PrintToPDF completion to the shell.
+class ShellPdfCallback : public CefPdfPrintCallback {
+ public:
+  explicit ShellPdfCallback(uint64_t tag) : tag_(tag) {}
+
+  void OnPdfPrintFinished(const CefString& path, bool ok) override {
+    (void)path;
+    if (g_callbacks && g_callbacks->on_pdf_result) {
+      g_callbacks->on_pdf_result(tag_, ok ? 1 : 0);
+    }
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellPdfCallback);
+};
+
+// Reports the number of cookies deleted for a site.
+class ShellDeleteCookiesCallback : public CefDeleteCookiesCallback {
+ public:
+  explicit ShellDeleteCookiesCallback(uint64_t tag) : tag_(tag) {}
+
+  void OnComplete(int num_deleted) override {
+    if (g_callbacks && g_callbacks->on_site_cleared) {
+      g_callbacks->on_site_cleared(tag_, num_deleted >= 0 ? 1 : 0);
+    }
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellDeleteCookiesCallback);
+};
+
+// Delivers page text requested for the AI side panel.
+class ShellTextVisitor : public CefStringVisitor {
+ public:
+  explicit ShellTextVisitor(uint64_t tag) : tag_(tag) {}
+
+  void Visit(const CefString& text) override {
+    if (g_callbacks && g_callbacks->on_page_text) {
+      std::string value = text.ToString();
+      value.resize(std::min<size_t>(value.size(), 64 * 1024));
+      g_callbacks->on_page_text(tag_, value.c_str());
+    }
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellTextVisitor);
+};
+
 // Reports page audio activity for the tab mute indicator. PCM packets are
 // discarded: the shell never renders audio itself, it only reflects state.
 class ShellAudioHandler : public CefAudioHandler {
@@ -815,7 +916,8 @@ class ShellClient : public CefClient {
         find_(new ShellFindHandler(tag)),
         context_(new ShellContextMenuHandler(tag)),
         request_(new ShellRequestHandler(tag)),
-        audio_(new ShellAudioHandler(tag)) {}
+        audio_(new ShellAudioHandler(tag)),
+        print_(new ShellPrintHandler()) {}
 
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return render_; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return life_; }
@@ -836,6 +938,7 @@ class ShellClient : public CefClient {
     return request_;
   }
   CefRefPtr<CefAudioHandler> GetAudioHandler() override { return audio_; }
+  CefRefPtr<CefPrintHandler> GetPrintHandler() override { return print_; }
 
  private:
   CefRefPtr<ShellRenderHandler> render_;
@@ -849,6 +952,7 @@ class ShellClient : public CefClient {
   CefRefPtr<ShellContextMenuHandler> context_;
   CefRefPtr<ShellRequestHandler> request_;
   CefRefPtr<ShellAudioHandler> audio_;
+  CefRefPtr<ShellPrintHandler> print_;
   IMPLEMENT_REFCOUNTING(ShellClient);
 };
 
@@ -1421,6 +1525,88 @@ void ioncore_cef_set_audio_muted(uint64_t tag, int mute) {
     return;
   }
   it->second->GetHost()->SetAudioMuted(mute != 0);
+}
+
+void ioncore_cef_print_pdf(uint64_t tag, const char* path) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second || !path || !*path) {
+    if (g_callbacks && g_callbacks->on_pdf_result) {
+      g_callbacks->on_pdf_result(tag, 0);
+    }
+    return;
+  }
+  CefPdfPrintSettings settings;
+  settings.print_background = 1;
+  it->second->GetHost()->PrintToPDF(path, settings,
+                                    new ShellPdfCallback(tag));
+}
+
+void ClearSiteOnIoThread(CefRefPtr<CefRequestContext> context,
+                         const std::string& url, uint64_t tag);
+
+class ClearSiteTask : public CefTask {
+ public:
+  ClearSiteTask(CefRefPtr<CefRequestContext> context, std::string url,
+                uint64_t tag)
+      : context_(context), url_(std::move(url)), tag_(tag) {}
+
+  void Execute() override {
+    ClearSiteOnIoThread(context_, url_, tag_);
+  }
+
+ private:
+  CefRefPtr<CefRequestContext> context_;
+  std::string url_;
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ClearSiteTask);
+};
+
+void ClearSiteOnIoThread(CefRefPtr<CefRequestContext> context,
+                         const std::string& url, uint64_t tag) {
+  CefRefPtr<CefCookieManager> manager = context->GetCookieManager(nullptr);
+  if (!manager) {
+    if (g_callbacks && g_callbacks->on_site_cleared) {
+      g_callbacks->on_site_cleared(tag, 0);
+    }
+    return;
+  }
+  if (!manager->DeleteCookies(url, "", new ShellDeleteCookiesCallback(tag))) {
+    if (g_callbacks && g_callbacks->on_site_cleared) {
+      g_callbacks->on_site_cleared(tag, 0);
+    }
+  }
+  manager->FlushStore(nullptr);
+}
+
+void ioncore_cef_clear_site(uint64_t tag, const char* url) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second || !url || !*url) {
+    if (g_callbacks && g_callbacks->on_site_cleared) {
+      g_callbacks->on_site_cleared(tag, 0);
+    }
+    return;
+  }
+  auto context = it->second->GetHost()->GetRequestContext();
+  std::string value = url;
+  CefPostTask(TID_IO, new ClearSiteTask(context, value, tag));
+}
+
+void ioncore_cef_request_text(uint64_t tag) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    if (g_callbacks && g_callbacks->on_page_text) {
+      g_callbacks->on_page_text(tag, "");
+    }
+    return;
+  }
+  CefRefPtr<CefFrame> frame = it->second->GetMainFrame();
+  if (!frame) {
+    if (g_callbacks && g_callbacks->on_page_text) {
+      g_callbacks->on_page_text(tag, "");
+    }
+    return;
+  }
+  frame->GetText(new ShellTextVisitor(tag));
 }
 
 int ioncore_cef_permission_respond(uint64_t tag, uint64_t prompt_id,

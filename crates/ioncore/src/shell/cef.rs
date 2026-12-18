@@ -37,6 +37,8 @@ type OnRequestBlocked = extern "C" fn(u64);
 type OnContextMenu = extern "C" fn(u64, *const c_char, *const c_char, *const c_char, c_int);
 type OnAudioState = extern "C" fn(u64, c_int);
 type OnFullscreen = extern "C" fn(u64, c_int);
+type OnResult = extern "C" fn(u64, c_int);
+type OnPageText = extern "C" fn(u64, *const c_char);
 
 #[repr(C)]
 struct Callbacks {
@@ -62,6 +64,9 @@ struct Callbacks {
     on_context_menu: OnContextMenu,
     on_audio_state: OnAudioState,
     on_fullscreen: OnFullscreen,
+    on_pdf_result: OnResult,
+    on_site_cleared: OnResult,
+    on_page_text: OnPageText,
 }
 
 unsafe extern "C" {
@@ -136,6 +141,9 @@ unsafe extern "C" {
     fn ioncore_cef_set_zoom(tag: u64, level: f64);
     fn ioncore_cef_get_zoom(tag: u64) -> f64;
     fn ioncore_cef_set_audio_muted(tag: u64, mute: c_int);
+    fn ioncore_cef_print_pdf(tag: u64, path: *const c_char);
+    fn ioncore_cef_clear_site(tag: u64, url: *const c_char);
+    fn ioncore_cef_request_text(tag: u64);
 }
 
 #[derive(Debug)]
@@ -226,6 +234,18 @@ pub enum BridgeEvent {
         tag: u64,
         fullscreen: bool,
     },
+    PdfDone {
+        tag: u64,
+        ok: bool,
+    },
+    SiteCleared {
+        tag: u64,
+        ok: bool,
+    },
+    PageText {
+        tag: u64,
+        text: String,
+    },
     Failed {
         tag: u64,
         message: String,
@@ -268,6 +288,9 @@ static CALLBACKS: Callbacks = Callbacks {
     on_context_menu,
     on_audio_state,
     on_fullscreen,
+    on_pdf_result,
+    on_site_cleared,
+    on_page_text,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -509,6 +532,27 @@ extern "C" fn on_fullscreen(tag: u64, fullscreen: c_int) {
         tag,
         fullscreen: fullscreen != 0,
     });
+}
+
+extern "C" fn on_pdf_result(tag: u64, ok: c_int) {
+    push_event(BridgeEvent::PdfDone { tag, ok: ok != 0 });
+}
+
+extern "C" fn on_site_cleared(tag: u64, ok: c_int) {
+    push_event(BridgeEvent::SiteCleared { tag, ok: ok != 0 });
+}
+
+extern "C" fn on_page_text(tag: u64, text: *const c_char) {
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        // SAFETY: CEF passes a live NUL-terminated string for this callback.
+        unsafe { CStr::from_ptr(text) }
+            .to_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    push_event(BridgeEvent::PageText { tag, text });
 }
 
 extern "C" fn on_find_result(tag: u64, count: c_int, active: c_int, _final: c_int) {
@@ -874,6 +918,29 @@ pub fn find(tag: u64, text: &str, forward: bool, find_next: bool) -> bool {
 pub fn stop_find(tag: u64) {
     // SAFETY: pure scalar C ABI call on the UI thread.
     unsafe { ioncore_cef_stop_find(tag) };
+}
+
+pub fn print_pdf(tag: u64, path: &str) -> bool {
+    let Some(path) = cstring(path) else {
+        return false;
+    };
+    // SAFETY: path is a live NUL-terminated UTF-8 string for the call.
+    unsafe { ioncore_cef_print_pdf(tag, path.as_ptr()) };
+    true
+}
+
+pub fn clear_site(tag: u64, url: &str) -> bool {
+    let Some(url) = cstring(url) else {
+        return false;
+    };
+    // SAFETY: url is a live NUL-terminated UTF-8 string for the call.
+    unsafe { ioncore_cef_clear_site(tag, url.as_ptr()) };
+    true
+}
+
+pub fn request_text(tag: u64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_request_text(tag) };
 }
 
 pub fn set_audio_muted(tag: u64, mute: bool) {

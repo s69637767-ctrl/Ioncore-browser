@@ -408,3 +408,265 @@ mod tests {
         assert!(!body.contains("\n\"messages\""));
     }
 }
+
+/// Maximum page text shipped to the model; the rest is cut on char boundary.
+pub const MAX_PAGE_TEXT_CHARS: usize = 12_000;
+
+/// Modes for page-context requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageMode {
+    Summarize,
+    Translate,
+    Ask,
+}
+
+impl PageMode {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Summarize),
+            1 => Some(Self::Translate),
+            2 => Some(Self::Ask),
+            _ => None,
+        }
+    }
+
+    fn system_prompt(self) -> &'static str {
+        match self {
+            Self::Summarize => {
+                "You summarize web pages. Answer with a compact bullet list of the key points in the page language. No preamble."
+            }
+            Self::Translate => {
+                "You translate web page text into Russian. Output only the translation of the provided content. No commentary."
+            }
+            Self::Ask => {
+                "You answer questions strictly using the provided page content. If the answer is absent from the page, say so. Be concise."
+            }
+        }
+    }
+}
+
+/// Trims extracted page text to the model budget, collapsing whitespace and
+/// cutting on a char boundary.
+pub fn trim_page_text(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut end = collapsed.len().min(MAX_PAGE_TEXT_CHARS * 4);
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let _ = MAX_PAGE_TEXT_CHARS;
+    collapsed[..end].to_owned()
+}
+
+/// Builds the chat-completions body for a page-context request.
+pub fn build_page_request(
+    model: &str,
+    mode: PageMode,
+    title: &str,
+    page_text: &str,
+    question: &str,
+) -> Result<String, String> {
+    if model.trim().is_empty() {
+        return Err("AI model is not configured".into());
+    }
+    let system = json_escape(mode.system_prompt());
+    let content = trim_page_text(page_text);
+    if content.is_empty() {
+        return Err("page text is empty".into());
+    }
+    let user = match mode {
+        PageMode::Ask => {
+            let question = question.trim();
+            if question.is_empty() {
+                return Err("question is empty".into());
+            }
+            json_escape(&format!(
+                "Page title: {title}\n\nPage content:\n{content}\n\nQuestion: {question}"
+            ))
+        }
+        PageMode::Summarize | PageMode::Translate => {
+            json_escape(&format!("Page title: {title}\n\nPage content:\n{content}"))
+        }
+    };
+    Ok(format!(
+        "{{\"model\":\"{}\",\"temperature\":0.2,\"messages\":[{{\"role\":\"system\",\"content\":\"{system}\"}},{{\"role\":\"user\",\"content\":\"{user}\"}}]}}",
+        json_escape(model)
+    ))
+}
+
+/// Performs a page-context chat-completions request and returns the assistant
+/// message text.
+pub async fn page_answer(
+    client: &ioncore_net::HttpsClient,
+    config: &AiConfig,
+    mode: PageMode,
+    title: &str,
+    page_text: &str,
+    question: &str,
+) -> Result<String, String> {
+    let body = build_page_request(&config.model, mode, title, page_text, question)?;
+    let response = client
+        .post_json(
+            &config.endpoint,
+            config.api_key.as_deref(),
+            &body,
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|error| format!("AI request failed: {error}"))?;
+    let content = parse_completion_response(&response)?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("AI answer is empty".into());
+    }
+    Ok(trimmed.chars().take(8_000).collect())
+}
+
+/// Persistent AI configuration overrides stored in the profile (outside
+/// private mode). Missing fields fall back to the environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiSettings {
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+}
+
+impl AiSettings {
+    /// Parses a `key=value` line; keys are `endpoint`, `model`, `key`. An
+    /// empty value clears the stored override.
+    pub fn parse_line(line: &str) -> Result<Self, String> {
+        let mut settings = Self::default();
+        for token in line.split_whitespace() {
+            let Some((key, value)) = token.split_once('=') else {
+                return Err(format!("invalid AI setting token: {token}"));
+            };
+            match key {
+                "endpoint" => {
+                    if value.is_empty() {
+                        settings.endpoint = None;
+                    } else if value.starts_with("https://") {
+                        settings.endpoint = Some(value.to_owned());
+                    } else {
+                        return Err("AI endpoint must be https://".into());
+                    }
+                }
+                "model" => {
+                    settings.model = (!value.is_empty()).then(|| value.to_owned());
+                }
+                "key" => {
+                    settings.api_key = (!value.is_empty()).then(|| value.to_owned());
+                }
+                other => return Err(format!("unknown AI setting: {other}")),
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.endpoint.is_none() && self.model.is_none() && self.api_key.is_none()
+    }
+
+    /// Resolves the effective configuration: profile settings first, then
+    /// environment, else an error.
+    pub fn resolve(&self) -> Result<AiConfig, String> {
+        let from_env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let endpoint = self
+            .endpoint
+            .clone()
+            .or_else(|| from_env("IONCORE_AI_ENDPOINT"))
+            .ok_or_else(|| "AI endpoint is not configured; set IONCORE_AI_ENDPOINT".to_owned())?;
+        if !endpoint.starts_with("https://") {
+            return Err("AI endpoint must be https://".into());
+        }
+        let model = self
+            .model
+            .clone()
+            .or_else(|| from_env("IONCORE_AI_MODEL"))
+            .ok_or_else(|| "AI model is not configured; set IONCORE_AI_MODEL".to_owned())?;
+        let api_key = self
+            .api_key
+            .clone()
+            .or_else(|| from_env("IONCORE_AI_API_KEY"));
+        Ok(AiConfig {
+            endpoint,
+            model,
+            api_key,
+        })
+    }
+}
+
+/// Rebuilds profile settings from stored `(key, value)` rows.
+pub fn settings_from_rows(rows: &[(String, String)]) -> AiSettings {
+    let mut settings = AiSettings::default();
+    for (key, value) in rows {
+        match key.as_str() {
+            "endpoint" => settings.endpoint = Some(value.clone()),
+            "model" => settings.model = Some(value.clone()),
+            "key" => settings.api_key = Some(value.clone()),
+            _ => {}
+        }
+    }
+    settings
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn trims_and_collapses_page_text() {
+        let raw = "  hello \n\t world  \u{1F600}尾 ";
+        assert_eq!(trim_page_text(raw), "hello world \u{1F600}尾");
+        let long = "word ".repeat(5_000);
+        let trimmed = trim_page_text(&long);
+        assert!(trimmed.len() <= MAX_PAGE_TEXT_CHARS * 4);
+        assert!(trimmed.is_char_boundary(trimmed.len()));
+        assert_eq!(trim_page_text("   "), "");
+    }
+
+    #[test]
+    fn builds_mode_specific_requests() -> Result<(), String> {
+        let config = AiConfig {
+            endpoint: "https://ai.test/v1".into(),
+            model: "m1".into(),
+            api_key: None,
+        };
+        let body = build_page_request(&config.model, PageMode::Ask, "Title", "page body", "what?")?;
+        assert!(body.contains("what?"));
+        assert!(body.contains("page body"));
+        assert!(build_page_request(&config.model, PageMode::Ask, "T", "b", "  ").is_err());
+        assert!(build_page_request(&config.model, PageMode::Summarize, "T", "", "x").is_err());
+        let summarize = build_page_request(&config.model, PageMode::Summarize, "T", "content", "")?;
+        assert!(summarize.contains("content"));
+        assert!(build_page_request(" ", PageMode::Summarize, "T", "c", "").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_settings_lines_and_resolves() -> Result<(), String> {
+        let settings = AiSettings::parse_line("endpoint=https://a.test/v1 model=m key=k")?;
+        assert_eq!(settings.endpoint.as_deref(), Some("https://a.test/v1"));
+        assert!(!settings.is_empty());
+        assert!(AiSettings::parse_line("endpoint=http://a.test").is_err());
+        assert!(AiSettings::parse_line("bogus=1").is_err());
+        assert!(AiSettings::parse_line("endpoint=").is_ok());
+        assert!(AiSettings::default().resolve().is_err());
+        let resolved = AiSettings::parse_line("endpoint=https://a.test/v1 model=m")?.resolve()?;
+        assert_eq!(resolved.endpoint, "https://a.test/v1");
+        assert_eq!(resolved.model, "m");
+        Ok(())
+    }
+
+    #[test]
+    fn rebuilds_settings_from_rows() {
+        let rows = vec![
+            ("endpoint".to_string(), "https://a.test/v1".to_string()),
+            ("model".to_string(), "m".to_string()),
+            ("unknown".to_string(), "x".to_string()),
+        ];
+        let settings = settings_from_rows(&rows);
+        assert_eq!(settings.model.as_deref(), Some("m"));
+        assert_eq!(settings.endpoint.as_deref(), Some("https://a.test/v1"));
+        assert!(settings.api_key.is_none());
+        assert!(settings_from_rows(&[]).is_empty());
+    }
+}

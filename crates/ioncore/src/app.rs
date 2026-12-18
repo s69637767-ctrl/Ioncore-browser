@@ -680,6 +680,19 @@ impl ApplicationHandler for App {
                     self.fail(event_loop, "GPU worker stopped".into());
                     return;
                 }
+                Some(Event::CaptureDone(result)) => {
+                    #[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]
+                    if let Some(shell) = self.shell.as_mut() {
+                        shell.on_capture_done(result);
+                        shell.after_cef_work();
+                    }
+                    #[cfg(not(all(
+                        feature = "cef-shell",
+                        target_os = "linux",
+                        target_arch = "x86_64"
+                    )))]
+                    let _ = result;
+                }
                 Some(Event::Initialized | Event::Recovered { .. } | Event::ImportEpoch { .. }) => {}
                 None => break,
             }

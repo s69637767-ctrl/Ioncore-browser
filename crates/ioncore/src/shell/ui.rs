@@ -125,6 +125,7 @@ pub enum Panel {
     None,
     Downloads,
     Ai,
+    PageAi,
     History,
     Bookmarks,
 }
@@ -164,6 +165,17 @@ pub fn blocked_chip_rect(window_width: f32) -> Rect {
         y: TAB_STRIP_HEIGHT + 10.0,
         width: BLOCKED_CHIP_WIDTH,
         height: 16.0,
+    }
+}
+
+/// Chip right of the tracker chip to clear cookies and cache of the site.
+pub fn clear_site_chip_rect(window_width: f32) -> Rect {
+    let chip = blocked_chip_rect(window_width);
+    Rect {
+        x: chip.x + chip.width + 4.0,
+        y: chip.y,
+        width: 70.0,
+        height: chip.height,
     }
 }
 
@@ -336,11 +348,77 @@ pub fn overlay_hit_test(
     None
 }
 
+/// Width of the right-docked page AI panel.
+pub const PAGE_AI_WIDTH: f32 = 380.0;
+
+/// Right-docked side panel for page-context AI requests.
+fn page_ai_rect(window_width: f32, window_height: f32) -> Rect {
+    let height = (window_height - CHROME_HEIGHT - 12.0).max(160.0);
+    let width = PAGE_AI_WIDTH.min((window_width - 16.0).max(240.0));
+    Rect {
+        x: window_width - width - 8.0,
+        y: CHROME_HEIGHT + 4.0,
+        width,
+        height,
+    }
+}
+
+fn page_ai_mode_rect(panel: Rect, index: usize) -> Rect {
+    Rect {
+        x: panel.x + 8.0 + index as f32 * 96.0,
+        y: panel.y + PANEL_HEADER_HEIGHT + 4.0,
+        width: 88.0,
+        height: 20.0,
+    }
+}
+
+fn page_ai_input_rect(panel: Rect) -> Rect {
+    Rect {
+        x: panel.x + 8.0,
+        y: panel.y + panel.height - 60.0,
+        width: panel.width - 16.0,
+        height: 24.0,
+    }
+}
+
+fn page_ai_submit_rect(panel: Rect) -> Rect {
+    Rect {
+        x: panel.x + 8.0,
+        y: panel.y + panel.height - 30.0,
+        width: 110.0,
+        height: 22.0,
+    }
+}
+
+/// Hit-test for the right-docked page AI panel.
+pub fn page_ai_hit_test(window_width: f32, window_height: f32, x: f32, y: f32) -> Option<Hit> {
+    let panel = page_ai_rect(window_width, window_height);
+    if !panel.contains(x, y) {
+        return None;
+    }
+    if panel_close_rect(panel).contains(x, y) {
+        return Some(Hit::PanelClose);
+    }
+    for index in 0..3u8 {
+        if page_ai_mode_rect(panel, index as usize).contains(x, y) {
+            return Some(Hit::PageAiMode(index));
+        }
+    }
+    if page_ai_input_rect(panel).contains(x, y) {
+        return Some(Hit::PageAiPrompt);
+    }
+    if page_ai_submit_rect(panel).contains(x, y) {
+        return Some(Hit::PageAiSubmit);
+    }
+    Some(Hit::None)
+}
+
 fn panel_rect(window_width: f32, panel: Panel) -> Option<Rect> {
     let (height, width) = match panel {
         Panel::None => return None,
         Panel::Downloads => (DOWNLOAD_PANEL_HEIGHT, PANEL_WIDTH),
         Panel::Ai => (AI_PANEL_HEIGHT, PANEL_WIDTH),
+        Panel::PageAi => return None,
         Panel::History | Panel::Bookmarks => (LIST_PANEL_HEIGHT, PANEL_WIDTH.max(560.0)),
     };
     let width = width.min((window_width - 16.0).max(240.0));
@@ -426,6 +504,10 @@ pub enum Hit {
     PanelClose,
     AiPrompt,
     AiGenerate,
+    PageAiPrompt,
+    PageAiMode(u8),
+    PageAiSubmit,
+    ClearSite,
     RuleToggle,
     RuleDelete,
     PermissionAccept,
@@ -508,6 +590,12 @@ pub fn hit_test(
         if address.contains(x, y) {
             return Hit::Address;
         }
+        if blocked_chip_rect(window_width).contains(x, y) {
+            return Hit::ToggleFilter;
+        }
+        if clear_site_chip_rect(window_width).contains(x, y) {
+            return Hit::ClearSite;
+        }
         return Hit::None;
     }
     Hit::Page
@@ -527,7 +615,7 @@ pub fn panel_hit_test(window_width: f32, panel: Panel, x: f32, y: f32) -> Option
         Panel::History | Panel::Bookmarks => {
             ((LIST_PANEL_HEIGHT - PANEL_HEADER_HEIGHT - 8.0) / PANEL_ROW_HEIGHT) as usize
         }
-        Panel::Ai | Panel::None => 0,
+        Panel::Ai | Panel::PageAi | Panel::None => 0,
     };
     if y >= header_bottom && y < header_bottom + rows as f32 * PANEL_ROW_HEIGHT {
         let index = ((y - header_bottom) / PANEL_ROW_HEIGHT) as usize;
@@ -539,7 +627,9 @@ pub fn panel_hit_test(window_width: f32, panel: Panel, x: f32, y: f32) -> Option
         };
     }
     match panel {
-        Panel::None | Panel::Downloads | Panel::History | Panel::Bookmarks => Some(Hit::None),
+        Panel::None | Panel::Downloads | Panel::History | Panel::Bookmarks | Panel::PageAi => {
+            Some(Hit::None)
+        }
         Panel::Ai => {
             if ai_input_rect(window_width).contains(x, y) {
                 return Some(Hit::AiPrompt);
@@ -716,6 +806,17 @@ pub struct UiState<'a> {
     pub context: Option<Vec<String>>,
     pub context_pos: (f32, f32),
     pub fullscreen: bool,
+    pub page_ai: Option<PageAiView<'a>>,
+}
+
+/// View model for the right-docked page AI panel.
+pub struct PageAiView<'a> {
+    pub mode: u8,
+    pub editing: Option<(&'a str, usize)>,
+    pub pending: bool,
+    pub answer: &'a str,
+    pub has_text: bool,
+    pub private: bool,
 }
 
 struct Painter<'a> {
@@ -1085,7 +1186,108 @@ pub fn build(
                 format!("blocked {count}")
             };
             painter.text(chip.x + 6.0, chip.y, chip.height, &label, 11.0, TEXT_DIM);
+            let clear = clear_site_chip_rect(width);
+            painter.rect(clear, BG_ADDRESS, 1.0);
+            painter.text(
+                clear.x + 6.0,
+                clear.y,
+                clear.height,
+                "clear",
+                11.0,
+                TEXT_DIM,
+            );
         }
+        if state.panel == Panel::PageAi
+            && let Some(view) = state.page_ai.as_ref()
+        {
+            let panel = page_ai_rect(width, height);
+            painter.rect(panel, BG_HINT_SELECTED, 0.92);
+            painter.text(
+                panel.x + 8.0,
+                panel.y,
+                PANEL_HEADER_HEIGHT,
+                "AI page",
+                13.0,
+                TEXT,
+            );
+            let close = panel_close_rect(panel);
+            painter.text(
+                close.x + 4.0,
+                close.y,
+                close.height,
+                "\u{00d7}",
+                13.0,
+                TEXT_DIM,
+            );
+            for (index, label) in ["Summarize", "Translate", "Ask"].iter().enumerate() {
+                let rect = page_ai_mode_rect(panel, index);
+                painter.rect(
+                    rect,
+                    if view.mode == index as u8 {
+                        ACCENT
+                    } else {
+                        BG_ADDRESS
+                    },
+                    1.0,
+                );
+                painter.text(rect.x + 6.0, rect.y, rect.height, label, 11.0, TEXT);
+            }
+            let state_line = if view.private {
+                "AI settings are not saved in private mode".to_owned()
+            } else if view.pending {
+                "Thinking...".to_owned()
+            } else if !view.has_text {
+                "Loading page text...".to_owned()
+            } else {
+                String::new()
+            };
+            if !state_line.is_empty() {
+                painter.text(
+                    panel.x + 8.0,
+                    panel.y + PANEL_HEADER_HEIGHT + 28.0,
+                    20.0,
+                    &painter.elide(&state_line, 12.0, panel.width - 16.0),
+                    12.0,
+                    TEXT_DIM,
+                );
+            }
+            let answer_bottom = panel.y + panel.height - 68.0;
+            let mut line_y = panel.y + PANEL_HEADER_HEIGHT + 52.0;
+            for word in view.answer.split_whitespace() {
+                if line_y >= answer_bottom {
+                    break;
+                }
+                let line = painter.elide(word, 12.0, panel.width - 16.0);
+                painter.text(panel.x + 8.0, line_y, 16.0, &line, 12.0, TEXT);
+                line_y += 16.0;
+            }
+            let input = page_ai_input_rect(panel);
+            painter.rect(input, BG_ADDRESS_EDIT, 1.0);
+            let (question, cursor) = match view.editing {
+                Some((text, cursor)) => (text.to_owned(), Some(cursor)),
+                None => (String::new(), None),
+            };
+            if let Some(cursor) = cursor {
+                let prefix = question.get(..cursor.min(question.len())).unwrap_or("");
+                let cursor_x = input.x + 8.0 + painter.measure(prefix, 13.0);
+                painter.rect(
+                    Rect {
+                        x: cursor_x.min(input.x + input.width - 4.0),
+                        y: input.y + 4.0,
+                        width: 1.5,
+                        height: input.height - 8.0,
+                    },
+                    ACCENT,
+                    1.0,
+                );
+            }
+            let visible = painter.elide(&question, 13.0, (input.width - 16.0).max(0.0));
+            painter.text(input.x + 8.0, input.y, input.height, &visible, 13.0, TEXT);
+            let submit = page_ai_submit_rect(panel);
+            painter.rect(submit, BG_ADDRESS, 1.0);
+            painter.text(submit.x + 6.0, submit.y, submit.height, "Run", 12.0, TEXT);
+        }
+
         let hint_rows = state.hints.len().min(MAX_HINTS);
         for index in 0..hint_rows {
             let Some(hit) = state.hints.get(index) else {
@@ -1113,6 +1315,7 @@ pub fn build(
             let title = match state.panel {
                 Panel::Downloads => "Downloads",
                 Panel::Ai => "AI site rule",
+                Panel::PageAi => "AI page",
                 Panel::History => "History",
                 Panel::Bookmarks => "Bookmarks",
                 Panel::None => "",
@@ -1292,7 +1495,7 @@ pub fn build(
                     };
                     painter.text(panel.x + 8.0, panel.y + 140.0, 20.0, help, 11.0, TEXT_DIM);
                 }
-                Panel::None => {}
+                Panel::PageAi | Panel::None => {}
             }
         }
     }
@@ -1654,6 +1857,7 @@ mod tests {
             context: None,
             context_pos: (0.0, 0.0),
             fullscreen: false,
+            page_ai: None,
         };
         let scene = build(1000.0, 700.0, &atlas, &state);
         let expected_top = 1.0 - 2.0 * CHROME_HEIGHT / 700.0;

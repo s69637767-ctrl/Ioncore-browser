@@ -96,6 +96,16 @@ pub enum StorageEvent {
         allowed: bool,
         result: Result<(), String>,
     },
+    AiSettingsLoaded {
+        result: Result<Vec<(String, String)>, String>,
+    },
+    AiSettingsSaved {
+        result: Result<(), String>,
+    },
+    PageAiDone {
+        seq: u64,
+        result: Result<String, String>,
+    },
 }
 
 enum Request {
@@ -177,6 +187,18 @@ enum Request {
         host: String,
         allowed: bool,
         at: i64,
+    },
+    LoadAiSettings,
+    SaveAiSetting {
+        key: String,
+        value: Option<String>,
+    },
+    PageAi {
+        seq: u64,
+        mode: u8,
+        title: String,
+        page_text: String,
+        question: String,
     },
     Close {
         done: SyncSender<Result<(), String>>,
@@ -348,6 +370,37 @@ impl StorageService {
         self.send(Request::SetFilterAllow { host, allowed, at })
     }
 
+    pub fn load_ai_settings(&self) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::LoadAiSettings)
+    }
+
+    pub fn save_ai_setting(&self, key: String, value: Option<String>) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::SaveAiSetting { key, value })
+    }
+
+    pub fn page_ai(
+        &self,
+        seq: u64,
+        mode: u8,
+        title: String,
+        page_text: String,
+        question: String,
+    ) -> bool {
+        self.send(Request::PageAi {
+            seq,
+            mode,
+            title,
+            page_text,
+            question,
+        })
+    }
+
     pub fn save_zoom(&self, host: String, level: f64) -> bool {
         if self.private {
             return false;
@@ -450,6 +503,14 @@ fn run(
         .map_err(error_text)?;
     let embedder =
         (!profile.is_private()).then(|| Embedder::spawn_for(model_directory_for(&profile)));
+    let mut ai_settings = if !profile.is_private() {
+        runtime
+            .block_on(profile.ai_settings())
+            .map(|rows| ai::settings_from_rows(&rows))
+            .unwrap_or_default()
+    } else {
+        ai::AiSettings::default()
+    };
     let mut profile = Some(profile);
     let mut outcome = Ok(());
     while let Ok(request) = requests.recv() {
@@ -718,6 +779,53 @@ fn run(
                     result,
                 });
             }
+            Request::LoadAiSettings => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => {
+                        runtime.block_on(profile.ai_settings()).map_err(error_text)
+                    }
+                    Some(_) => Err("AI settings disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::AiSettingsLoaded { result });
+            }
+            Request::SaveAiSetting { key, value } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => {
+                        let outcome = runtime
+                            .block_on(profile.set_ai_setting(key.clone(), value.clone()))
+                            .map_err(error_text);
+                        if outcome.is_ok() {
+                            apply_ai_setting(&mut ai_settings, &key, value);
+                        }
+                        outcome
+                    }
+                    Some(_) => Err("AI settings are not saved in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::AiSettingsSaved { result });
+            }
+            Request::PageAi {
+                seq,
+                mode,
+                title,
+                page_text,
+                question,
+            } => {
+                let result = match profile.as_ref() {
+                    Some(profile) => (|| {
+                        let page_mode = ai::PageMode::from_u8(mode)
+                            .ok_or_else(|| "invalid page AI mode".to_owned())?;
+                        let config = ai_settings.resolve()?;
+                        let client = profile.https_client().map_err(error_text)?;
+                        runtime.block_on(ai::page_answer(
+                            &client, &config, page_mode, &title, &page_text, &question,
+                        ))
+                    })(),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::PageAiDone { seq, result });
+            }
             Request::Close { done } => {
                 let result = match profile.take() {
                     Some(profile) => runtime.block_on(profile.close()).map_err(error_text),
@@ -739,6 +847,16 @@ fn run(
         embedder.shutdown();
     }
     outcome
+}
+
+fn apply_ai_setting(settings: &mut ai::AiSettings, key: &str, value: Option<String>) {
+    let field = match key {
+        "endpoint" => &mut settings.endpoint,
+        "model" => &mut settings.model,
+        "key" => &mut settings.api_key,
+        _ => return,
+    };
+    *field = value;
 }
 
 #[cfg(test)]

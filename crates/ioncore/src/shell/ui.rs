@@ -15,7 +15,7 @@ pub const TOOLBAR_HEIGHT: f32 = 36.0;
 pub const CHROME_HEIGHT: f32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT;
 pub const HINT_HEIGHT: f32 = 26.0;
 pub const MAX_HINTS: usize = 6;
-const TAB_GAP: f32 = 4.0;
+pub const TAB_GAP: f32 = 4.0;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 200.0;
 const NEW_TAB_WIDTH: f32 = 28.0;
@@ -26,6 +26,8 @@ pub const PANEL_WIDTH: f32 = 520.0;
 pub const PANEL_ROW_HEIGHT: f32 = 24.0;
 pub const DOWNLOAD_PANEL_HEIGHT: f32 = 144.0;
 pub const AI_PANEL_HEIGHT: f32 = 176.0;
+pub const LIST_PANEL_HEIGHT: f32 = 336.0;
+pub const FIND_BAR_HEIGHT: f32 = 32.0;
 const PANEL_HEADER_HEIGHT: f32 = 26.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,6 +113,8 @@ pub enum Panel {
     None,
     Downloads,
     Ai,
+    History,
+    Bookmarks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +141,25 @@ pub struct DialogBanner {
     pub origin: String,
     pub message: String,
     pub text: String,
+}
+
+pub fn find_bar_rect(window_width: f32) -> Rect {
+    let width = 420.0f32.min((window_width - 24.0).max(240.0));
+    Rect {
+        x: window_width - width - 12.0,
+        y: CHROME_HEIGHT,
+        width,
+        height: FIND_BAR_HEIGHT,
+    }
+}
+
+fn find_close_rect(bar: Rect) -> Rect {
+    Rect {
+        x: bar.x + bar.width - 22.0,
+        y: bar.y + 4.0,
+        width: 18.0,
+        height: bar.height - 8.0,
+    }
 }
 
 pub const BANNER_HEIGHT: f32 = 44.0;
@@ -209,9 +232,19 @@ pub fn overlay_hit_test(
     window_height: f32,
     has_permission: bool,
     has_dialog: bool,
+    has_find: bool,
     x: f32,
     y: f32,
 ) -> Option<Hit> {
+    if has_find {
+        let bar = find_bar_rect(window_width);
+        if bar.contains(x, y) {
+            if find_close_rect(bar).contains(x, y) {
+                return Some(Hit::FindClose);
+            }
+            return Some(Hit::None);
+        }
+    }
     if has_dialog {
         let dialog = dialog_rect(window_width, window_height);
         let (accept, cancel) = banner_button_rects(dialog);
@@ -240,6 +273,7 @@ fn panel_rect(window_width: f32, panel: Panel) -> Option<Rect> {
         Panel::None => return None,
         Panel::Downloads => (DOWNLOAD_PANEL_HEIGHT, PANEL_WIDTH),
         Panel::Ai => (AI_PANEL_HEIGHT, PANEL_WIDTH),
+        Panel::History | Panel::Bookmarks => (LIST_PANEL_HEIGHT, PANEL_WIDTH.max(560.0)),
     };
     let width = width.min((window_width - 16.0).max(240.0));
     Some(Rect {
@@ -330,6 +364,10 @@ pub enum Hit {
     PermissionDeny,
     DialogAccept,
     DialogCancel,
+    FindClose,
+    HistoryRow(usize),
+    BookmarkRow(usize),
+    DownloadOpen(usize),
 }
 
 pub fn hit_test(
@@ -405,9 +443,25 @@ pub fn panel_hit_test(window_width: f32, panel: Panel, x: f32, y: f32) -> Option
     if panel_close_rect(rect).contains(x, y) {
         return Some(Hit::PanelClose);
     }
+    let header_bottom = rect.y + PANEL_HEADER_HEIGHT;
+    let rows = match panel {
+        Panel::Downloads => 4,
+        Panel::History | Panel::Bookmarks => {
+            ((LIST_PANEL_HEIGHT - PANEL_HEADER_HEIGHT - 8.0) / PANEL_ROW_HEIGHT) as usize
+        }
+        Panel::Ai | Panel::None => 0,
+    };
+    if y >= header_bottom && y < header_bottom + rows as f32 * PANEL_ROW_HEIGHT {
+        let index = ((y - header_bottom) / PANEL_ROW_HEIGHT) as usize;
+        return match panel {
+            Panel::Downloads => Some(Hit::DownloadOpen(index)),
+            Panel::History => Some(Hit::HistoryRow(index)),
+            Panel::Bookmarks => Some(Hit::BookmarkRow(index)),
+            _ => Some(Hit::None),
+        };
+    }
     match panel {
-        Panel::None => Some(Hit::None),
-        Panel::Downloads => Some(Hit::None),
+        Panel::None | Panel::Downloads | Panel::History | Panel::Bookmarks => Some(Hit::None),
         Panel::Ai => {
             if ai_input_rect(window_width).contains(x, y) {
                 return Some(Hit::AiPrompt);
@@ -574,6 +628,10 @@ pub struct UiState<'a> {
     pub status: Option<&'a str>,
     pub permission: Option<(String, PermissionBanner)>,
     pub dialog: Option<(u64, DialogBanner)>,
+    pub find: Option<(&'a str, u32, u32)>,
+    pub zoom_percent: Option<u32>,
+    pub history: &'a [SearchHit],
+    pub bookmarks: &'a [SearchHit],
 }
 
 struct Painter<'a> {
@@ -894,6 +952,19 @@ pub fn build(
         let text_x = rect.x + ((rect.width - label_width) * 0.5).max(2.0);
         painter.text(text_x, rect.y, rect.height, label, size, TEXT);
     }
+    if let Some(percent) = state.zoom_percent {
+        let label = format!("{percent}%");
+        let label_width = painter.measure(&label, 11.0);
+        let rect = Rect {
+            x: address.x + address.width + 4.0,
+            y: TAB_STRIP_HEIGHT + 10.0,
+            width: label_width + 8.0,
+            height: 16.0,
+        };
+        painter.rect(rect, BG_ADDRESS, 1.0);
+        painter.text(rect.x + 4.0, rect.y, rect.height, &label, 11.0, TEXT_DIM);
+    }
+
     if let Some(status) = state.status {
         let max_width = (width - 220.0).clamp(80.0, 280.0);
         let visible = painter.elide(status, 12.0, max_width);
@@ -929,6 +1000,8 @@ pub fn build(
         let title = match state.panel {
             Panel::Downloads => "Downloads",
             Panel::Ai => "AI site rule",
+            Panel::History => "History",
+            Panel::Bookmarks => "Bookmarks",
             Panel::None => "",
         };
         painter.text(
@@ -971,6 +1044,46 @@ pub fn build(
                         _ => format!("{name}  failed"),
                     };
                     let visible = painter.elide(&state_text, 12.0, (panel.width - 24.0).max(0.0));
+                    painter.text(panel.x + 8.0, row_y, PANEL_ROW_HEIGHT, &visible, 12.0, TEXT);
+                }
+            }
+            Panel::History | Panel::Bookmarks => {
+                let rows = match state.panel {
+                    Panel::History => state.history,
+                    _ => state.bookmarks,
+                };
+                if rows.is_empty() {
+                    painter.text(
+                        panel.x + 8.0,
+                        panel.y + PANEL_HEADER_HEIGHT,
+                        PANEL_ROW_HEIGHT,
+                        "Nothing here yet",
+                        12.0,
+                        TEXT_DIM,
+                    );
+                }
+                let capacity =
+                    ((LIST_PANEL_HEIGHT - PANEL_HEADER_HEIGHT - 8.0) / PANEL_ROW_HEIGHT) as usize;
+                for (index, row) in rows.iter().take(capacity).enumerate() {
+                    let row_y = panel.y + PANEL_HEADER_HEIGHT + index as f32 * PANEL_ROW_HEIGHT;
+                    if index % 2 == 1 {
+                        painter.rect(
+                            Rect {
+                                x: panel.x + 4.0,
+                                y: row_y,
+                                width: panel.width - 8.0,
+                                height: PANEL_ROW_HEIGHT,
+                            },
+                            BG_ADDRESS,
+                            1.0,
+                        );
+                    }
+                    let label = if row.title.trim().is_empty() {
+                        row.url.clone()
+                    } else {
+                        format!("{} — {}", row.title, row.url)
+                    };
+                    let visible = painter.elide(&label, 12.0, (panel.width - 24.0).max(0.0));
                     painter.text(panel.x + 8.0, row_y, PANEL_ROW_HEIGHT, &visible, 12.0, TEXT);
                 }
             }
@@ -1093,6 +1206,38 @@ pub fn build(
         );
         painter.rect(deny, BG_ADDRESS, 1.0);
         painter.text(deny.x + 14.0, deny.y, deny.height, "Deny", 12.0, TEXT);
+    }
+
+    if let Some((query, count, active)) = state.find {
+        let bar = find_bar_rect(width);
+        let close = find_close_rect(bar);
+        painter.rect(bar, BG_TOOLBAR, 0.98);
+        painter.rect(
+            Rect {
+                x: bar.x + 8.0,
+                y: bar.y + 5.0,
+                width: bar.width - 44.0,
+                height: bar.height - 10.0,
+            },
+            BG_ADDRESS,
+            1.0,
+        );
+        let visible = painter.elide(query, 13.0, (bar.width - 70.0).max(40.0));
+        painter.text(
+            bar.x + 16.0,
+            bar.y + 5.0,
+            bar.height - 10.0,
+            &visible,
+            13.0,
+            TEXT,
+        );
+        let counter = if count == 0 {
+            String::from("0/0")
+        } else {
+            format!("{active}/{count}")
+        };
+        painter.text(close.x - 52.0, bar.y, bar.height, &counter, 12.0, TEXT_DIM);
+        painter.text(close.x + 3.0, close.y, close.height, "×", 13.0, TEXT_DIM);
     }
 
     if let Some((_, dialog)) = state.dialog.as_ref() {
@@ -1232,28 +1377,82 @@ mod tests {
         let width = 1000.0;
         let height = 700.0;
         assert_eq!(
-            overlay_hit_test(width, height, true, true, 200.0, CHROME_HEIGHT + 20.0),
+            overlay_hit_test(
+                width,
+                height,
+                true,
+                true,
+                false,
+                200.0,
+                CHROME_HEIGHT + 20.0
+            ),
             None
         );
         let permission = permission_rect(width);
         let (accept, deny) = banner_button_rects(permission);
         assert_eq!(
-            overlay_hit_test(width, height, true, false, accept.x + 4.0, accept.y + 4.0),
+            overlay_hit_test(
+                width,
+                height,
+                true,
+                false,
+                false,
+                accept.x + 4.0,
+                accept.y + 4.0
+            ),
             Some(Hit::PermissionAccept)
         );
         assert_eq!(
-            overlay_hit_test(width, height, true, false, deny.x + 4.0, deny.y + 4.0),
+            overlay_hit_test(
+                width,
+                height,
+                true,
+                false,
+                false,
+                deny.x + 4.0,
+                deny.y + 4.0
+            ),
             Some(Hit::PermissionDeny)
         );
         let dialog = dialog_rect(width, height);
         let (accept, cancel) = banner_button_rects(dialog);
         assert_eq!(
-            overlay_hit_test(width, height, false, true, accept.x + 4.0, accept.y + 4.0),
+            overlay_hit_test(
+                width,
+                height,
+                false,
+                true,
+                false,
+                accept.x + 4.0,
+                accept.y + 4.0
+            ),
             Some(Hit::DialogAccept)
         );
         assert_eq!(
-            overlay_hit_test(width, height, false, true, cancel.x + 4.0, cancel.y + 4.0),
+            overlay_hit_test(
+                width,
+                height,
+                false,
+                true,
+                false,
+                cancel.x + 4.0,
+                cancel.y + 4.0
+            ),
             Some(Hit::DialogCancel)
+        );
+        let bar = find_bar_rect(width);
+        let close = find_close_rect(bar);
+        assert_eq!(
+            overlay_hit_test(
+                width,
+                height,
+                false,
+                false,
+                true,
+                close.x + 4.0,
+                close.y + 4.0
+            ),
+            Some(Hit::FindClose)
         );
     }
 
@@ -1277,6 +1476,10 @@ mod tests {
             status: None,
             permission: None,
             dialog: None,
+            find: None,
+            zoom_percent: None,
+            history: &[],
+            bookmarks: &[],
         };
         let scene = build(1000.0, 700.0, &atlas, &state);
         let expected_top = 1.0 - 2.0 * CHROME_HEIGHT / 700.0;

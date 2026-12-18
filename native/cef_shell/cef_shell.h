@@ -52,6 +52,9 @@ typedef struct ioncore_cef_callbacks {
   // DevTools lookup finished. |url| is the frontend URL (empty on failure) and
   // |error| describes the failure when |url| is empty.
   void (*on_devtools_result)(uint64_t tag, const char* url, const char* error);
+  // Find-in-page progress: |count| matches, |active| is the 1-based ordinal of
+  // the selected match. |final| is set on the last update of a search pass.
+  void (*on_find_result)(uint64_t tag, int count, int active, int final);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that
@@ -123,6 +126,14 @@ int ioncore_cef_permission_respond(uint64_t tag, uint64_t prompt_id, int accept)
 // the lookup was started (result arrives through on_devtools_result) and 0 when
 // remote debugging is unavailable or the tag is unknown.
 int ioncore_cef_devtools_open(uint64_t tag);
+
+// Runs find-in-page; an empty |text| stops finding and clears the selection.
+void ioncore_cef_find(uint64_t tag, const char* text, int forward,
+                      int match_case, int find_next);
+void ioncore_cef_stop_find(uint64_t tag);
+// Page zoom in Chromium zoom-level units (0 = 100%); one step is +-0.5.
+void ioncore_cef_set_zoom(uint64_t tag, double level);
+double ioncore_cef_get_zoom(uint64_t tag);
 
 int ioncore_cef_js_dialog_respond(uint64_t tag, uint64_t dialog_id, int accept,
                                   const char* text);

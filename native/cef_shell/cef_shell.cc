@@ -21,6 +21,7 @@
 #include "include/cef_cookie.h"
 #include "include/cef_display_handler.h"
 #include "include/cef_download_handler.h"
+#include "include/cef_find_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
@@ -642,6 +643,25 @@ class ShellJSDialogHandler : public CefJSDialogHandler {
   IMPLEMENT_REFCOUNTING(ShellJSDialogHandler);
 };
 
+// Reports find-in-page progress from CefBrowserHost::Find() to the shell UI.
+class ShellFindHandler : public CefFindHandler {
+ public:
+  explicit ShellFindHandler(uint64_t tag) : tag_(tag) {}
+
+  void OnFindResult(CefRefPtr<CefBrowser> browser, int identifier, int count,
+                    const CefRect& selectionRect, int activeMatchOrdinal,
+                    bool finalUpdate) override {
+    if (g_callbacks && g_callbacks->on_find_result) {
+      g_callbacks->on_find_result(tag_, count, activeMatchOrdinal,
+                                  finalUpdate ? 1 : 0);
+    }
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellFindHandler);
+};
+
 class ShellClient : public CefClient {
  public:
   explicit ShellClient(uint64_t tag)
@@ -651,7 +671,8 @@ class ShellClient : public CefClient {
         display_(new ShellDisplayHandler(tag)),
         download_(new ShellDownloadHandler(tag)),
         permission_(new ShellPermissionHandler(tag)),
-        jsdialog_(new ShellJSDialogHandler(tag)) {}
+        jsdialog_(new ShellJSDialogHandler(tag)),
+        find_(new ShellFindHandler(tag)) {}
 
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return render_; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return life_; }
@@ -664,6 +685,7 @@ class ShellClient : public CefClient {
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override {
     return jsdialog_;
   }
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return find_; }
 
  private:
   CefRefPtr<ShellRenderHandler> render_;
@@ -673,6 +695,7 @@ class ShellClient : public CefClient {
   CefRefPtr<ShellDownloadHandler> download_;
   CefRefPtr<ShellPermissionHandler> permission_;
   CefRefPtr<ShellJSDialogHandler> jsdialog_;
+  CefRefPtr<ShellFindHandler> find_;
   IMPLEMENT_REFCOUNTING(ShellClient);
 };
 
@@ -1199,6 +1222,44 @@ int ioncore_cef_devtools_open(uint64_t tag) {
   it->second->GetHost()->ExecuteDevToolsMethod(message_id, "Target.getTargetInfo",
                                                nullptr);
   return 1;
+}
+
+void ioncore_cef_find(uint64_t tag, const char* text, int forward,
+                      int match_case, int find_next) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return;
+  }
+  CefRefPtr<CefBrowserHost> host = it->second->GetHost();
+  if (text == nullptr || *text == 0) {
+    host->StopFinding(true);
+    return;
+  }
+  host->Find(text, forward != 0, match_case != 0, find_next != 0);
+}
+
+void ioncore_cef_stop_find(uint64_t tag) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return;
+  }
+  it->second->GetHost()->StopFinding(true);
+}
+
+void ioncore_cef_set_zoom(uint64_t tag, double level) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return;
+  }
+  it->second->GetHost()->SetZoomLevel(level);
+}
+
+double ioncore_cef_get_zoom(uint64_t tag) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return 0.0;
+  }
+  return it->second->GetHost()->GetZoomLevel();
 }
 
 int ioncore_cef_permission_respond(uint64_t tag, uint64_t prompt_id,

@@ -71,6 +71,23 @@ pub enum StorageEvent {
         seq: u64,
         result: Result<Vec<SessionTab>, String>,
     },
+    HistoryListed {
+        seq: u64,
+        result: Result<Vec<SearchHit>, String>,
+    },
+    BookmarksListed {
+        seq: u64,
+        result: Result<Vec<SearchHit>, String>,
+    },
+    Zoom {
+        seq: u64,
+        host: String,
+        level: f64,
+    },
+    ZoomSaved {
+        host: String,
+        result: Result<(), String>,
+    },
 }
 
 enum Request {
@@ -130,6 +147,22 @@ enum Request {
     },
     LoadSession {
         seq: u64,
+    },
+    ListHistory {
+        seq: u64,
+        limit: usize,
+    },
+    ListBookmarks {
+        seq: u64,
+        limit: usize,
+    },
+    LookupZoom {
+        seq: u64,
+        host: String,
+    },
+    SaveZoom {
+        host: String,
+        level: f64,
     },
     Close {
         done: SyncSender<Result<(), String>>,
@@ -266,6 +299,28 @@ impl StorageService {
             allowed,
             at,
         })
+    }
+
+    pub fn list_history(&self, seq: u64, limit: usize) -> bool {
+        self.send(Request::ListHistory { seq, limit })
+    }
+
+    pub fn list_bookmarks(&self, seq: u64, limit: usize) -> bool {
+        self.send(Request::ListBookmarks { seq, limit })
+    }
+
+    pub fn lookup_zoom(&self, seq: u64, host: String) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::LookupZoom { seq, host })
+    }
+
+    pub fn save_zoom(&self, host: String, level: f64) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::SaveZoom { host, level })
     }
 
     pub fn save_session(&self, tabs: Vec<SessionTab>) -> bool {
@@ -565,6 +620,47 @@ fn run(
                     None => Err("storage is closing".into()),
                 };
                 let _ = events.try_send(StorageEvent::SessionLoaded { seq, result });
+            }
+            Request::ListHistory { seq, limit } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.list_history(limit))
+                        .map_err(error_text),
+                    Some(_) => Err("history disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::HistoryListed { seq, result });
+            }
+            Request::ListBookmarks { seq, limit } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.list_bookmarks(limit))
+                        .map_err(error_text),
+                    Some(_) => Err("bookmarks disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::BookmarksListed { seq, result });
+            }
+            Request::LookupZoom { seq, host } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.zoom(host.clone()))
+                        .map_err(error_text),
+                    Some(_) => Err("zoom persistence disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let level = result.unwrap_or(None).unwrap_or(0.0);
+                let _ = events.try_send(StorageEvent::Zoom { seq, host, level });
+            }
+            Request::SaveZoom { host, level } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.set_zoom(host.clone(), level))
+                        .map_err(error_text),
+                    Some(_) => Err("zoom persistence disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::ZoomSaved { host, result });
             }
             Request::Close { done } => {
                 let result = match profile.take() {

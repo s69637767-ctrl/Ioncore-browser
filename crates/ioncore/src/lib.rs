@@ -209,6 +209,24 @@ impl Profile {
         self.history()?.load_session().await
     }
 
+    pub async fn set_zoom(&self, host: String, level: f64) -> StorageResult<()> {
+        self.history()?
+            .set_zoom(Self::normalize_host(&host)?, level)
+            .await
+    }
+
+    pub async fn zoom(&self, host: String) -> StorageResult<Option<f64>> {
+        self.history()?.zoom(Self::normalize_host(&host)?).await
+    }
+
+    pub async fn list_history(&self, limit: usize) -> StorageResult<Vec<SearchHit>> {
+        self.history()?.list_history(limit).await
+    }
+
+    pub async fn list_bookmarks(&self, limit: usize) -> StorageResult<Vec<SearchHit>> {
+        self.history()?.list_bookmarks(limit).await
+    }
+
     pub async fn close(self) -> StorageResult<()> {
         if let Some(storage) = self.storage {
             let checkpoint = storage.checkpoint().await;

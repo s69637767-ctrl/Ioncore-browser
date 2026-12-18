@@ -98,7 +98,7 @@ pub struct SessionTab {
     pub active: bool,
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_SESSION_TABS: usize = 64;
 const MAX_RULE_BYTES: usize = 256 * 1024;
 
@@ -253,6 +253,10 @@ impl Database {
             )?;
             version = 3;
         }
+        if version < 4 {
+            tx.execute_batch("CREATE TABLE zoom(host TEXT PRIMARY KEY, level REAL NOT NULL);")?;
+            version = 4;
+        }
         if version != SCHEMA_VERSION {
             return Err(StorageError::Schema);
         }
@@ -294,6 +298,75 @@ impl Database {
             )
             .optional()?;
         Ok(value.map(|allowed| allowed != 0))
+    }
+
+    fn set_zoom(&self, host: &str, level: f64) -> Result<()> {
+        validate_domain(host)?;
+        if !level.is_finite() || !(-9.0..=9.0).contains(&level) {
+            return Err(StorageError::Invalid("zoom level out of bounds"));
+        }
+        self.connection.execute(
+            "INSERT INTO zoom(host,level) VALUES(?1,?2) ON CONFLICT(host) DO UPDATE SET level=excluded.level",
+            params![host, level],
+        )?;
+        Ok(())
+    }
+
+    fn zoom(&self, host: &str) -> Result<Option<f64>> {
+        validate_domain(host)?;
+        let level: Option<f64> = self
+            .connection
+            .query_row(
+                "SELECT level FROM zoom WHERE host=?1",
+                params![host],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(level)
+    }
+
+    fn list_history(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        if !(1..=1000).contains(&limit) {
+            return Err(StorageError::Invalid("history limit must be 1..=1000"));
+        }
+        Ok(self
+            .connection
+            .prepare(
+                "SELECT p.id,p.url,p.title FROM pages p
+                 JOIN history h ON h.page_id=p.id
+                 GROUP BY p.id ORDER BY MAX(h.visited_at) DESC LIMIT ?1",
+            )?
+            .query_map([limit as i64], |row| {
+                Ok(SearchHit {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    score: 0.0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn list_bookmarks(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        if !(1..=1000).contains(&limit) {
+            return Err(StorageError::Invalid("bookmark limit must be 1..=1000"));
+        }
+        Ok(self
+            .connection
+            .prepare(
+                "SELECT b.page_id,p.url,b.label FROM bookmarks b
+                 JOIN pages p ON p.id=b.page_id
+                 ORDER BY b.created_at DESC,b.page_id LIMIT ?1",
+            )?
+            .query_map([limit as i64], |row| {
+                Ok(SearchHit {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    score: 0.0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     fn save_session(&mut self, tabs: &[SessionTab]) -> Result<()> {
@@ -660,6 +733,18 @@ impl Storage {
     }
     pub async fn load_session(&self) -> Result<Vec<SessionTab>> {
         self.call(|db| db.load_session()).await
+    }
+    pub async fn set_zoom(&self, host: String, level: f64) -> Result<()> {
+        self.call(move |db| db.set_zoom(&host, level)).await
+    }
+    pub async fn zoom(&self, host: String) -> Result<Option<f64>> {
+        self.call(move |db| db.zoom(&host)).await
+    }
+    pub async fn list_history(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        self.call(move |db| db.list_history(limit)).await
+    }
+    pub async fn list_bookmarks(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        self.call(move |db| db.list_bookmarks(limit)).await
     }
     /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
     /// reported; checkpointing never silently claims a fully flushed database.

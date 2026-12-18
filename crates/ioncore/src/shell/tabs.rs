@@ -12,6 +12,7 @@ pub struct Tab {
     pub page_id: Option<i64>,
     pub last_recorded_url: Option<String>,
     pub bookmarked: bool,
+    pub pinned: bool,
 }
 
 impl Tab {
@@ -26,6 +27,7 @@ impl Tab {
             page_id: None,
             last_recorded_url: None,
             bookmarked: false,
+            pinned: false,
         }
     }
 
@@ -68,6 +70,42 @@ impl Tabs {
         self.items.push(Tab::new(id, url));
         self.active = Some(id);
         id
+    }
+
+    /// Moves a tab to `index` (clamped). Returns the previous index.
+    pub fn move_to(&mut self, id: u64, index: usize) -> Option<usize> {
+        let from = self.items.iter().position(|tab| tab.id == id)?;
+        let clamped = index.min(self.items.len() - 1);
+        if from == clamped {
+            return Some(from);
+        }
+        let tab = self.items.remove(from);
+        self.items.insert(clamped, tab);
+        Some(from)
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) -> bool {
+        let Some(tab) = self.items.iter_mut().find(|tab| tab.id == id) else {
+            return false;
+        };
+        tab.pinned = !tab.pinned;
+        let pin = tab.pinned;
+        // Pinned tabs always sort to the front; unpinning places the tab after
+        // the last pinned one.
+        let pinned_count = self.items.iter().filter(|tab| tab.pinned).count();
+        let Some(index) = self.items.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        if pin {
+            self.move_to(id, pinned_count.saturating_sub(1));
+        } else {
+            self.move_to(id, index.max(pinned_count));
+        }
+        true
+    }
+
+    pub fn pinned(&self, id: u64) -> bool {
+        self.get(id).is_some_and(|tab| tab.pinned)
     }
 
     pub fn close(&mut self, id: u64) -> Option<u64> {
@@ -209,5 +247,28 @@ mod tests {
             Some("Example")
         );
         assert!(!tabs.restore(&[], 0));
+    }
+
+    #[test]
+    fn tabs_reorder_pin_and_keep_selection() {
+        let mut tabs = Tabs::new();
+        let a = tabs.open("https://a.test/");
+        let b = tabs.open("https://b.test/");
+        let c = tabs.open("https://c.test/");
+        assert_eq!(tabs.move_to(c, 0), Some(2));
+        assert_eq!(tabs.ids(), vec![c, a, b]);
+        assert_eq!(tabs.move_to(c, 99), Some(0));
+        assert_eq!(tabs.ids(), vec![a, b, c]);
+        assert!(tabs.toggle_pin(b));
+        assert!(tabs.pinned(b));
+        assert_eq!(tabs.ids(), vec![b, a, c]);
+        assert!(tabs.toggle_pin(b));
+        assert!(!tabs.pinned(b));
+        // With no other pinned tabs the unpinned tab keeps its slot.
+        assert_eq!(tabs.ids(), vec![b, a, c]);
+        // Selection survives reorder of the active tab.
+        assert!(tabs.select(c));
+        tabs.move_to(c, 0);
+        assert_eq!(tabs.active_id(), Some(c));
     }
 }

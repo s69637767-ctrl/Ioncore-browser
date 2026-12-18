@@ -390,3 +390,44 @@ async fn permissions_and_session_round_trip_and_validate()
     reopened.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn zoom_round_trip_and_panel_lists_are_ordered()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Storage::open(dir.path().join("browser.db"), 2).await?;
+    assert_eq!(db.zoom("example.com".into()).await?, None);
+    db.set_zoom("example.com".into(), 0.5).await?;
+    db.set_zoom("example.com".into(), 1.0).await?;
+    assert_eq!(db.zoom("example.com".into()).await?, Some(1.0));
+    assert!(matches!(
+        db.set_zoom("example.com".into(), 99.0).await,
+        Err(StorageError::Invalid(_))
+    ));
+
+    let first = db
+        .record_visit(page("https://a.test", "alpha"), 10, None)
+        .await?;
+    let second = db
+        .record_visit(page("https://b.test", "beta"), 20, None)
+        .await?;
+    db.bookmark(second, "second".into(), 30).await?;
+    db.bookmark(first, "first".into(), 40).await?;
+    let history = db.list_history(10).await?;
+    assert_eq!(
+        history
+            .iter()
+            .map(|hit| hit.url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://b.test", "https://a.test"]
+    );
+    let bookmarks = db.list_bookmarks(10).await?;
+    assert_eq!(
+        bookmarks
+            .iter()
+            .map(|hit| hit.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["first", "second"]
+    );
+    Ok(())
+}

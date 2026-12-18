@@ -91,6 +91,11 @@ fn permission_kind_code(permissions: u32) -> i64 {
     permissions.trailing_zeros() as i64
 }
 
+/// Chromium zoom levels are logarithmic; the UI shows plain percent.
+fn zoom_percent(level: f64) -> u32 {
+    (level.exp() * 100.0).round().clamp(25.0, 500.0) as u32
+}
+
 fn url_host(url: &str) -> Option<String> {
     let parsed = Url::parse(url).ok()?;
     let host = parsed
@@ -320,6 +325,23 @@ fn key_text_units(text: &str) -> Option<Vec<u16>> {
     )
 }
 
+/// Find-in-page bar state driven by `CefBrowserHost::Find`.
+struct FindBar {
+    editor: Editor,
+    count: u32,
+    active: u32,
+}
+
+impl FindBar {
+    fn new() -> Self {
+        Self {
+            editor: Editor::new(""),
+            count: 0,
+            active: 0,
+        }
+    }
+}
+
 pub struct Shell {
     storage: StorageService,
     clipboard: ClipboardService,
@@ -368,6 +390,14 @@ pub struct Shell {
     session_seq: u64,
     session_dirty: bool,
     session_fingerprint: u64,
+    find: Option<FindBar>,
+    zoom_level: f64,
+    zoom_seq: u64,
+    history_rows: Vec<SearchHit>,
+    bookmark_rows: Vec<SearchHit>,
+    list_seq: u64,
+    closed_tabs: Vec<(String, String)>,
+    tab_drag: Option<u64>,
 }
 
 impl Shell {
@@ -435,6 +465,14 @@ impl Shell {
             session_seq: 0,
             session_dirty: false,
             session_fingerprint: 0,
+            find: None,
+            zoom_level: 0.0,
+            zoom_seq: 0,
+            history_rows: Vec::new(),
+            bookmark_rows: Vec::new(),
+            list_seq: 0,
+            closed_tabs: Vec::new(),
+            tab_drag: None,
         })
     }
 
@@ -529,6 +567,14 @@ impl Shell {
                         },
                     )
                 }),
+                find: self
+                    .find
+                    .as_ref()
+                    .map(|find| (find.editor.text.as_str(), find.count, find.active)),
+                zoom_percent: (self.zoom_level.abs() > f64::EPSILON)
+                    .then(|| zoom_percent(self.zoom_level)),
+                history: &self.history_rows,
+                bookmarks: &self.bookmark_rows,
             };
             let scene = Arc::new(ui::build(self.width, self.height, &self.atlas, &state));
             if sender.try_send(Command::Ui(Some(scene))).is_ok() {
@@ -637,6 +683,160 @@ impl Shell {
         Ok(())
     }
 
+    fn open_find(&mut self) {
+        self.find.get_or_insert(FindBar::new());
+        self.ui_dirty = true;
+    }
+
+    fn close_find(&mut self) {
+        if self.find.take().is_some()
+            && let Some(tag) = self.tabs.active_id()
+        {
+            cef::stop_find(tag);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn run_find(&mut self, forward: bool) {
+        let Some(tag) = self.tabs.active_id() else {
+            return;
+        };
+        let Some(find) = self.find.as_mut() else {
+            return;
+        };
+        let text = find.editor.text.trim().to_owned();
+        if text.is_empty() {
+            cef::stop_find(tag);
+            find.count = 0;
+            find.active = 0;
+        } else {
+            cef::find(tag, &text, forward, true);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn find_key(&mut self, event: &KeyEvent, named: Option<NamedKey>, shift: bool) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        let mut edited = false;
+        match named {
+            Some(NamedKey::Enter) => self.run_find(!shift),
+            Some(NamedKey::Escape) => self.close_find(),
+            Some(NamedKey::Backspace) => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor.backspace();
+                }
+                edited = true;
+            }
+            Some(NamedKey::Space) => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor.insert_char(' ');
+                }
+                edited = true;
+            }
+            _ => {
+                if let Some(text) = event.text.as_ref()
+                    && let Some(find) = self.find.as_mut()
+                {
+                    find.editor.insert_text(text);
+                    edited = true;
+                }
+            }
+        }
+        if edited {
+            self.run_find(true);
+        }
+    }
+
+    fn apply_zoom(&mut self, level: f64) {
+        let level = level.clamp(-9.0, 9.0);
+        if (level - self.zoom_level).abs() > f64::EPSILON || level == 0.0 {
+            self.zoom_level = level;
+        }
+        if let Some(tag) = self.tabs.active_id() {
+            cef::set_zoom(tag, level);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn change_zoom(&mut self, delta: Option<f64>) {
+        let level = match delta {
+            Some(step) => self.zoom_level + step,
+            None => 0.0,
+        };
+        self.apply_zoom(level);
+        if let Some(host) = self.tabs.active().and_then(|tab| url_host(&tab.url))
+            && !self.storage.is_private()
+        {
+            self.storage.save_zoom(host, self.zoom_level);
+        }
+    }
+
+    fn request_zoom_for_active(&mut self) {
+        let Some(host) = self.tabs.active().and_then(|tab| url_host(&tab.url)) else {
+            self.apply_zoom(0.0);
+            return;
+        };
+        if self.storage.is_private() {
+            self.apply_zoom(0.0);
+            return;
+        }
+        self.zoom_seq += 1;
+        self.storage.lookup_zoom(self.zoom_seq, host);
+    }
+
+    fn toggle_pin_active(&mut self) {
+        if let Some(tag) = self.tabs.active_id()
+            && self.tabs.toggle_pin(tag)
+        {
+            self.ui_dirty = true;
+        }
+    }
+
+    fn reopen_closed_tab(&mut self) -> Result<(), String> {
+        if self.storage.is_private() {
+            self.set_status("Tab restore is disabled in private mode");
+            return Ok(());
+        }
+        let Some((url, _)) = self.closed_tabs.pop() else {
+            return Ok(());
+        };
+        self.open_tab(&url)
+    }
+
+    fn refresh_lists(&mut self) {
+        self.list_seq += 1;
+        match self.panel {
+            Panel::History => {
+                self.storage.list_history(self.list_seq, 200);
+            }
+            Panel::Bookmarks => {
+                self.storage.list_bookmarks(self.list_seq, 200);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_download(&mut self, index: usize) {
+        let len = self.downloads.len();
+        let Some(download) = len
+            .checked_sub(index + 1)
+            .and_then(|offset| self.downloads.get(offset))
+        else {
+            return;
+        };
+        if download.state != 1 {
+            self.set_status("Download is not complete yet");
+            return;
+        }
+        let path = download.path.clone();
+        match std::process::Command::new("xdg-open").arg(&path).spawn() {
+            Ok(_) => self.set_status(format!("Opened {path}")),
+            Err(error) => self.set_status(format!("Cannot open {path}: {error}")),
+        }
+    }
+
     fn open_tab(&mut self, url: &str) -> Result<(), String> {
         if let Some(previous) = self.tabs.active_id()
             && self.created.contains(&previous)
@@ -660,6 +860,24 @@ impl Shell {
     fn close_tab(&mut self, tag: u64) -> Result<(), String> {
         if self.tabs.get(tag).is_none() {
             return Ok(());
+        }
+        if !self.storage.is_private()
+            && let Some(tab) = self.tabs.get(tag)
+        {
+            let entry = (tab.url.clone(), tab.title.clone());
+            self.closed_tabs.push(entry);
+            if self.closed_tabs.len() > 16 {
+                self.closed_tabs.remove(0);
+            }
+        }
+        if self.tab_drag == Some(tag) {
+            self.tab_drag = None;
+        }
+        if let Some(find) = self.find.as_mut()
+            && self.tabs.active_id() == Some(tag)
+        {
+            find.count = 0;
+            find.active = 0;
         }
         let was_active = self.tabs.active_id() == Some(tag);
         if self.created.contains(&tag) {
@@ -864,6 +1082,9 @@ impl Shell {
             self.panel = panel;
             if panel != Panel::Ai {
                 self.ai_editor = None;
+            }
+            if panel == Panel::History || panel == Panel::Bookmarks {
+                self.refresh_lists();
             }
         }
         self.ui_dirty = true;
@@ -1429,8 +1650,39 @@ impl Shell {
                         self.focus_address();
                         return Ok(());
                     }
+                    KeyCode::KeyT if shift => {
+                        return self.reopen_closed_tab();
+                    }
                     KeyCode::KeyT => {
                         return self.open_tab("about:blank");
+                    }
+                    KeyCode::KeyP if shift => {
+                        self.toggle_pin_active();
+                        return Ok(());
+                    }
+                    KeyCode::KeyF => {
+                        self.open_find();
+                        return Ok(());
+                    }
+                    KeyCode::KeyH => {
+                        self.toggle_panel(Panel::History);
+                        return Ok(());
+                    }
+                    KeyCode::KeyO if shift => {
+                        self.toggle_panel(Panel::Bookmarks);
+                        return Ok(());
+                    }
+                    KeyCode::Equal | KeyCode::NumpadAdd => {
+                        self.change_zoom(Some(0.5));
+                        return Ok(());
+                    }
+                    KeyCode::Minus | KeyCode::NumpadSubtract => {
+                        self.change_zoom(Some(-0.5));
+                        return Ok(());
+                    }
+                    KeyCode::Digit0 | KeyCode::Numpad0 => {
+                        self.change_zoom(None);
+                        return Ok(());
                     }
                     KeyCode::KeyW => {
                         if let Some(tag) = self.tabs.active_id() {
@@ -1494,6 +1746,10 @@ impl Shell {
                     self.answer_js_dialog(false);
                     return Ok(());
                 }
+                if self.find.is_some() {
+                    self.close_find();
+                    return Ok(());
+                }
                 if self.editor.is_some() {
                     self.cancel_editor();
                 } else if self.ai_editor.is_some() {
@@ -1509,6 +1765,10 @@ impl Shell {
         }
         if self.js_dialog.is_some() {
             return self.dialog_key(event, named);
+        }
+        if self.find.is_some() {
+            self.find_key(event, named, shift);
+            return Ok(());
         }
         if self.editor.is_some() {
             return self.editor_key(event, named, ctrl, alt);
@@ -1562,6 +1822,7 @@ impl Shell {
             self.height,
             self.permission.is_some(),
             self.js_dialog.is_some(),
+            self.find.is_some(),
             x,
             y,
         ) {
@@ -1591,6 +1852,18 @@ impl Shell {
 
     pub fn cursor_moved(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
+        if let Some(tag) = self.tab_drag {
+            let count = self.tabs.len();
+            let width = ui::tab_width(self.width, count);
+            if width > 0.0 {
+                let index = (((x - ui::TAB_GAP) / (width + ui::TAB_GAP)).floor() as i32)
+                    .clamp(0, count.saturating_sub(1) as i32) as usize;
+                if self.tabs.move_to(tag, index).is_some() {
+                    self.ui_dirty = true;
+                }
+            }
+            return;
+        }
         let hit = self.hit_at(x, y);
         if hit == Hit::Page {
             if let Some(tag) = self.active_forward_tag() {
@@ -1620,10 +1893,16 @@ impl Shell {
     pub fn mouse_input(&mut self, button: MouseButton, state: ElementState) -> Result<(), String> {
         let (x, y) = self.cursor;
         let hit = self.hit_at(x, y);
+        if state == ElementState::Released && button == MouseButton::Left {
+            self.tab_drag = None;
+        }
         if state == ElementState::Pressed {
             if button == MouseButton::Left {
                 match hit {
-                    Hit::Tab(tag) => return self.activate_tab(tag),
+                    Hit::Tab(tag) => {
+                        self.tab_drag = Some(tag);
+                        return self.activate_tab(tag);
+                    }
                     Hit::CloseTab(tag) => return self.close_tab(tag),
                     Hit::NewTab => return self.open_tab("about:blank"),
                     Hit::Back => {
@@ -1696,6 +1975,33 @@ impl Shell {
                     }
                     Hit::DialogCancel => {
                         self.answer_js_dialog(false);
+                        return Ok(());
+                    }
+                    Hit::FindClose => {
+                        self.close_find();
+                        return Ok(());
+                    }
+                    Hit::HistoryRow(index) => {
+                        if let Some(url) = self.history_rows.get(index).map(|hit| hit.url.clone()) {
+                            self.clear_editor();
+                            self.panel = Panel::None;
+                            self.ui_dirty = true;
+                            return self.navigate(&url);
+                        }
+                        return Ok(());
+                    }
+                    Hit::BookmarkRow(index) => {
+                        if let Some(url) = self.bookmark_rows.get(index).map(|hit| hit.url.clone())
+                        {
+                            self.clear_editor();
+                            self.panel = Panel::None;
+                            self.ui_dirty = true;
+                            return self.navigate(&url);
+                        }
+                        return Ok(());
+                    }
+                    Hit::DownloadOpen(index) => {
+                        self.open_download(index);
                         return Ok(());
                     }
                     Hit::Page | Hit::None => {
@@ -1994,6 +2300,33 @@ impl Shell {
                         }
                     }
                 }
+                StorageEvent::HistoryListed { seq, result } => {
+                    if seq == self.list_seq
+                        && let Ok(rows) = result
+                    {
+                        self.history_rows = rows;
+                        self.ui_dirty = true;
+                    }
+                }
+                StorageEvent::BookmarksListed { seq, result } => {
+                    if seq == self.list_seq
+                        && let Ok(rows) = result
+                    {
+                        self.bookmark_rows = rows;
+                        self.ui_dirty = true;
+                    }
+                }
+                StorageEvent::Zoom { seq, host, level } => {
+                    let active_host = self.tabs.active().and_then(|tab| url_host(&tab.url));
+                    if seq == self.zoom_seq && active_host.as_deref() == Some(host.as_str()) {
+                        self.apply_zoom(level);
+                    }
+                }
+                StorageEvent::ZoomSaved { result, .. } => {
+                    if let Err(error) = result {
+                        self.set_status(format!("Zoom not saved: {error}"));
+                    }
+                }
                 StorageEvent::HistoryCleared { result } => match result {
                     Ok(count) => {
                         self.set_status(format!("History cleared ({count} pages)"));
@@ -2196,6 +2529,7 @@ impl Shell {
     }
 
     fn on_address(&mut self, tag: u64, url: String) {
+        let mut changed = false;
         if let Some(tab) = self.tabs.get_mut(tag)
             && tab.url != url
         {
@@ -2203,7 +2537,15 @@ impl Shell {
             tab.page_id = None;
             tab.bookmarked = false;
             tab.last_recorded_url = None;
+            changed = true;
             self.ui_dirty = true;
+        }
+        if changed && self.tabs.active_id() == Some(tag) {
+            if let Some(find) = self.find.as_mut() {
+                find.count = 0;
+                find.active = 0;
+            }
+            self.request_zoom_for_active();
         }
     }
 
@@ -2372,6 +2714,15 @@ impl Shell {
                     }
                 }
                 BridgeEvent::DevTools { tag, result } => self.on_devtools_result(tag, result),
+                BridgeEvent::FindResult { tag, count, active } => {
+                    if self.tabs.active_id() == Some(tag)
+                        && let Some(find) = self.find.as_mut()
+                    {
+                        find.count = count;
+                        find.active = active;
+                        self.ui_dirty = true;
+                    }
+                }
                 BridgeEvent::Failed { tag, message } => {
                     if failure.is_none() {
                         failure = Some(format!("CEF tag {tag}: {message}"));

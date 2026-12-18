@@ -31,6 +31,7 @@ type OnPermissionRequest = extern "C" fn(u64, u64, c_int, *const c_char, u32);
 type OnPermissionDismissed = extern "C" fn(u64, u64);
 type OnJsDialog = extern "C" fn(u64, u64, c_int, *const c_char, *const c_char, *const c_char);
 type OnDevToolsResult = extern "C" fn(u64, *const c_char, *const c_char);
+type OnFindResult = extern "C" fn(u64, c_int, c_int, c_int);
 
 #[repr(C)]
 struct Callbacks {
@@ -50,6 +51,7 @@ struct Callbacks {
     on_js_dialog: OnJsDialog,
     on_js_dialog_closed: OnBeforeClose,
     on_devtools_result: OnDevToolsResult,
+    on_find_result: OnFindResult,
 }
 
 unsafe extern "C" {
@@ -113,6 +115,16 @@ unsafe extern "C" {
         text: *const c_char,
     ) -> c_int;
     fn ioncore_cef_devtools_open(tag: u64) -> c_int;
+    fn ioncore_cef_find(
+        tag: u64,
+        text: *const c_char,
+        forward: c_int,
+        match_case: c_int,
+        find_next: c_int,
+    );
+    fn ioncore_cef_stop_find(tag: u64);
+    fn ioncore_cef_set_zoom(tag: u64, level: f64);
+    fn ioncore_cef_get_zoom(tag: u64) -> f64;
 }
 
 #[derive(Debug)]
@@ -180,6 +192,11 @@ pub enum BridgeEvent {
         tag: u64,
         result: Result<String, String>,
     },
+    FindResult {
+        tag: u64,
+        count: u32,
+        active: u32,
+    },
     Failed {
         tag: u64,
         message: String,
@@ -216,6 +233,7 @@ static CALLBACKS: Callbacks = Callbacks {
     on_js_dialog,
     on_js_dialog_closed,
     on_devtools_result,
+    on_find_result,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -404,6 +422,14 @@ extern "C" fn on_js_dialog(
 
 extern "C" fn on_js_dialog_closed(tag: u64) {
     push_event(BridgeEvent::JsDialogClosed { tag });
+}
+
+extern "C" fn on_find_result(tag: u64, count: c_int, active: c_int, _final: c_int) {
+    push_event(BridgeEvent::FindResult {
+        tag,
+        count: u32::try_from(count).unwrap_or(0),
+        active: u32::try_from(active).unwrap_or(0),
+    });
 }
 
 extern "C" fn on_devtools_result(tag: u64, url: *const c_char, error: *const c_char) {
@@ -737,6 +763,40 @@ pub fn devtools_open(tag: u64) -> bool {
     // SAFETY: `ioncore_cef_devtools_open` is a plain C call on the UI thread.
     let ok = unsafe { ioncore_cef_devtools_open(tag) };
     ok != 0
+}
+
+/// Runs find-in-page on a browser tag; empty text stops finding.
+pub fn find(tag: u64, text: &str, forward: bool, find_next: bool) -> bool {
+    let Some(text) = cstring(text) else {
+        return false;
+    };
+    // SAFETY: text is a live NUL-terminated UTF-8 string for the call.
+    unsafe {
+        ioncore_cef_find(
+            tag,
+            text.as_ptr(),
+            i32::from(forward),
+            0,
+            i32::from(find_next),
+        )
+    };
+    true
+}
+
+/// Stops find-in-page and clears the highlighted selection.
+pub fn stop_find(tag: u64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_stop_find(tag) };
+}
+
+pub fn set_zoom(tag: u64, level: f64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_set_zoom(tag, level) };
+}
+
+pub fn get_zoom(tag: u64) -> f64 {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_get_zoom(tag) }
 }
 
 pub fn permission_respond(tag: u64, prompt_id: u64, accept: bool) -> bool {

@@ -98,7 +98,7 @@ pub struct SessionTab {
     pub active: bool,
 }
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const MAX_SESSION_TABS: usize = 64;
 const MAX_RULE_BYTES: usize = 256 * 1024;
 
@@ -257,6 +257,12 @@ impl Database {
             tx.execute_batch("CREATE TABLE zoom(host TEXT PRIMARY KEY, level REAL NOT NULL);")?;
             version = 4;
         }
+        if version < 5 {
+            tx.execute_batch(
+                "CREATE TABLE filter_allow(host TEXT PRIMARY KEY, created_at INTEGER NOT NULL);",
+            )?;
+            version = 5;
+        }
         if version != SCHEMA_VERSION {
             return Err(StorageError::Schema);
         }
@@ -366,6 +372,29 @@ impl Database {
                     score: 0.0,
                 })
             })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn set_filter_allow(&self, host: &str, allowed: bool, at: i64) -> Result<()> {
+        validate_domain(host)?;
+        if allowed {
+            self.connection.execute(
+                "INSERT INTO filter_allow(host,created_at) VALUES(?1,?2)
+                 ON CONFLICT(host) DO UPDATE SET created_at=excluded.created_at",
+                params![host, at],
+            )?;
+        } else {
+            self.connection
+                .execute("DELETE FROM filter_allow WHERE host=?1", params![host])?;
+        }
+        Ok(())
+    }
+
+    fn filter_allow_list(&self) -> Result<Vec<String>> {
+        Ok(self
+            .connection
+            .prepare("SELECT host FROM filter_allow ORDER BY host")?
+            .query_map([], |row| row.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -745,6 +774,13 @@ impl Storage {
     }
     pub async fn list_bookmarks(&self, limit: usize) -> Result<Vec<SearchHit>> {
         self.call(move |db| db.list_bookmarks(limit)).await
+    }
+    pub async fn set_filter_allow(&self, host: String, allowed: bool, at: i64) -> Result<()> {
+        self.call(move |db| db.set_filter_allow(&host, allowed, at))
+            .await
+    }
+    pub async fn filter_allow_list(&self) -> Result<Vec<String>> {
+        self.call(|db| db.filter_allow_list()).await
     }
     /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
     /// reported; checkpointing never silently claims a fully flushed database.

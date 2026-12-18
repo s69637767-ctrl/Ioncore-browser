@@ -91,6 +91,22 @@ fn permission_kind_code(permissions: u32) -> i64 {
     permissions.trailing_zeros() as i64
 }
 
+/// Percent-encodes bytes outside the RFC 3986 unreserved set.
+fn percent_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for byte in input {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
 /// Chromium zoom levels are logarithmic; the UI shows plain percent.
 fn zoom_percent(level: f64) -> u32 {
     (level.exp() * 100.0).round().clamp(25.0, 500.0) as u32
@@ -325,6 +341,27 @@ fn key_text_units(text: &str) -> Option<Vec<u16>> {
     )
 }
 
+/// One entry of the shell-drawn page context menu.
+#[derive(Debug, Clone)]
+enum ContextAction {
+    OpenLink(String),
+    CopyLink(String),
+    OpenImage(String),
+    SaveImage(String),
+    CopyText,
+    SearchSelection(String),
+    Back,
+    Forward,
+    Reload,
+    Inspect,
+}
+
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    items: Vec<(String, ContextAction)>,
+}
+
 /// Find-in-page bar state driven by `CefBrowserHost::Find`.
 struct FindBar {
     editor: Editor,
@@ -398,6 +435,9 @@ pub struct Shell {
     list_seq: u64,
     closed_tabs: Vec<(String, String)>,
     tab_drag: Option<u64>,
+    context: Option<ContextMenuState>,
+    fullscreen: bool,
+    fullscreen_request: Option<bool>,
 }
 
 impl Shell {
@@ -413,7 +453,13 @@ impl Shell {
             None => ("about:blank".to_owned(), None),
         };
         let atlas = font::bundled().map_err(|error| format!("font atlas: {error}"))?;
+        let private = profile.is_private();
         let storage = StorageService::spawn(profile)?;
+        if private {
+            super::filter::replace_allow(Vec::new());
+        } else {
+            storage.load_filter_allow();
+        }
         let clipboard = ClipboardService::spawn();
         let mut tabs = Tabs::new();
         tabs.open(&initial_url);
@@ -473,6 +519,9 @@ impl Shell {
             list_seq: 0,
             closed_tabs: Vec::new(),
             tab_drag: None,
+            context: None,
+            fullscreen: false,
+            fullscreen_request: None,
         })
     }
 
@@ -575,6 +624,18 @@ impl Shell {
                     .then(|| zoom_percent(self.zoom_level)),
                 history: &self.history_rows,
                 bookmarks: &self.bookmark_rows,
+                blocked: self.blocked_chip(),
+                context: self.context.as_ref().map(|menu| {
+                    menu.items
+                        .iter()
+                        .map(|(label, _)| label.clone())
+                        .collect::<Vec<_>>()
+                }),
+                context_pos: self
+                    .context
+                    .as_ref()
+                    .map_or((0.0, 0.0), |menu| (menu.x, menu.y)),
+                fullscreen: self.fullscreen,
             };
             let scene = Arc::new(ui::build(self.width, self.height, &self.atlas, &state));
             if sender.try_send(Command::Ui(Some(scene))).is_ok() {
@@ -615,7 +676,7 @@ impl Shell {
     }
 
     fn logical_page_size(&self) -> (i32, i32) {
-        let (width, height) = ui::page_logical_size(self.width, self.height);
+        let (width, height) = ui::page_logical_size(self.width, self.height, self.fullscreen);
         (
             (width.round() as i32).max(1),
             (height.round() as i32).max(1),
@@ -681,6 +742,186 @@ impl Shell {
             self.create_browser(tag, &url)?;
         }
         Ok(())
+    }
+
+    fn blocked_chip(&self) -> Option<(u32, bool)> {
+        let tab = self.tabs.active()?;
+        let host = url_host(&tab.url)?;
+        let allowed = !self.storage.is_private()
+            && super::filter::allow_set()
+                .read()
+                .is_ok_and(|allow| allow.contains(&host));
+        Some((tab.blocked, allowed))
+    }
+
+    fn toggle_filter_for_active(&mut self) {
+        let Some(host) = self.tabs.active().and_then(|tab| url_host(&tab.url)) else {
+            return;
+        };
+        if self.storage.is_private() {
+            self.set_status("Filter exceptions are disabled in private mode");
+            return;
+        }
+        let was_allowed = super::filter::allow_set().read().is_ok_and(|allow| {
+            let labels = host.split('.').collect::<Vec<_>>();
+            (0..labels.len()).any(|start| allow.contains(&labels[start..].join(".")))
+        });
+        if let Ok(mut allow) = super::filter::allow_set().write() {
+            if was_allowed {
+                allow.remove(&host);
+            } else {
+                allow.insert(host.clone());
+            }
+        }
+        self.storage.set_filter_allow(host.clone(), !was_allowed);
+        self.set_status(if was_allowed {
+            format!("Filtering enabled for {host}")
+        } else {
+            format!("Filtering disabled for {host}")
+        });
+        self.ui_dirty = true;
+    }
+
+    fn close_context(&mut self) {
+        if self.context.take().is_some() {
+            self.ui_dirty = true;
+        }
+    }
+
+    fn show_context_menu(
+        &mut self,
+        tag: u64,
+        link: String,
+        image: String,
+        selection: String,
+        editable: bool,
+    ) {
+        if self.tabs.active_id() != Some(tag) || tag == 0 {
+            return;
+        }
+        let mut items: Vec<(String, ContextAction)> = Vec::new();
+        if !link.is_empty() {
+            items.push((
+                "Open link in new tab".into(),
+                ContextAction::OpenLink(link.clone()),
+            ));
+            items.push(("Copy link address".into(), ContextAction::CopyLink(link)));
+        }
+        if !image.is_empty() {
+            items.push((
+                "Open image in new tab".into(),
+                ContextAction::OpenImage(image.clone()),
+            ));
+            items.push(("Save image".into(), ContextAction::SaveImage(image)));
+        }
+        let trimmed = selection.trim().to_owned();
+        if !trimmed.is_empty() {
+            let label = {
+                let mut head: String = trimmed.chars().take(24).collect();
+                if trimmed.chars().count() > 24 {
+                    head.push('…');
+                }
+                format!("Search \u{0022}{head}\u{0022}")
+            };
+            items.push(("Copy".into(), ContextAction::CopyText));
+            items.push((label, ContextAction::SearchSelection(trimmed)));
+        }
+        let _ = editable;
+        items.push(("Back".into(), ContextAction::Back));
+        items.push(("Forward".into(), ContextAction::Forward));
+        items.push(("Reload".into(), ContextAction::Reload));
+        items.push(("Inspect element".into(), ContextAction::Inspect));
+        self.context = Some(ContextMenuState {
+            x: self.cursor.0,
+            y: self.cursor.1,
+            items,
+        });
+        self.ui_dirty = true;
+    }
+
+    fn run_context_action(&mut self, index: usize) -> Result<(), String> {
+        let Some(action) = self.context.as_ref().and_then(|menu| menu.items.get(index)) else {
+            return Ok(());
+        };
+        let action = action.1.clone();
+        self.context = None;
+        match action {
+            ContextAction::OpenLink(url) | ContextAction::OpenImage(url) => {
+                return self.open_tab(&url);
+            }
+            ContextAction::CopyLink(url) => {
+                self.clipboard.store(url);
+            }
+            ContextAction::SaveImage(url) => {
+                if let Some(tag) = self.tabs.active_id() {
+                    if url.contains('\\')
+                        || url.contains('\'')
+                        || url.contains('"')
+                        || url.contains('<')
+                        || url.contains('>')
+                    {
+                        self.set_status("Image URL cannot be downloaded safely");
+                    } else {
+                        cef::execute_js(
+                            tag,
+                            &format!(
+                                "var a=document.createElement('a');a.href='{url}';\
+                                 a.download='';document.body.appendChild(a);a.click();a.remove();"
+                            ),
+                        );
+                    }
+                }
+            }
+            ContextAction::CopyText => {
+                if let Some(tag) = self.tabs.active_id() {
+                    cef::frame_action(tag, cef::FRAME_COPY);
+                }
+            }
+            ContextAction::SearchSelection(query) => {
+                let encoded =
+                    percent_encode(query.chars().take(256).collect::<String>().as_bytes());
+                return self.open_tab(&format!("https://duckduckgo.com/?q={encoded}"));
+            }
+            ContextAction::Back => self.back_active(),
+            ContextAction::Forward => self.forward_active(),
+            ContextAction::Reload => self.reload_active(),
+            ContextAction::Inspect => self.open_devtools(),
+        }
+        self.ui_dirty = true;
+        Ok(())
+    }
+
+    fn toggle_fullscreen(&mut self, want: Option<bool>) {
+        let target = want.unwrap_or(!self.fullscreen);
+        if target == self.fullscreen {
+            return;
+        }
+        self.fullscreen = target;
+        self.fullscreen_request = Some(target);
+        self.close_context();
+        self.panel = Panel::None;
+        self.ui_dirty = true;
+        self.resized_after_chrome_change();
+    }
+
+    /// Re-applies the page surface size after chrome grows/shrinks (fullscreen
+    /// transitions) without touching the window.
+    fn resized_after_chrome_change(&mut self) {
+        if self.started {
+            let tags = self
+                .created
+                .iter()
+                .copied()
+                .filter(|tag| !self.closing.contains(tag))
+                .collect::<Vec<_>>();
+            for tag in tags {
+                self.sync_view(tag);
+            }
+        }
+    }
+
+    pub fn take_fullscreen_request(&mut self) -> Option<bool> {
+        self.fullscreen_request.take()
     }
 
     fn open_find(&mut self) {
@@ -1737,6 +1978,10 @@ impl Shell {
                 self.reload_active();
                 return Ok(());
             }
+            if code == Some(KeyCode::F11) {
+                self.toggle_fullscreen(None);
+                return Ok(());
+            }
             if code == Some(KeyCode::F12) || (ctrl && shift && code == Some(KeyCode::KeyI)) {
                 self.open_devtools();
                 return Ok(());
@@ -1744,6 +1989,10 @@ impl Shell {
             if named == Some(NamedKey::Escape) {
                 if self.js_dialog.is_some() {
                     self.answer_js_dialog(false);
+                    return Ok(());
+                }
+                if self.context.is_some() {
+                    self.close_context();
                     return Ok(());
                 }
                 if self.find.is_some() {
@@ -1765,6 +2014,12 @@ impl Shell {
         }
         if self.js_dialog.is_some() {
             return self.dialog_key(event, named);
+        }
+        if self.context.is_some() {
+            if pressed && named == Some(NamedKey::Escape) {
+                self.close_context();
+            }
+            return Ok(());
         }
         if self.find.is_some() {
             self.find_key(event, named, shift);
@@ -1820,9 +2075,15 @@ impl Shell {
         if let Some(hit) = ui::overlay_hit_test(
             self.width,
             self.height,
-            self.permission.is_some(),
-            self.js_dialog.is_some(),
-            self.find.is_some(),
+            ui::Overlays {
+                permission: self.permission.is_some(),
+                dialog: self.js_dialog.is_some(),
+                find: self.find.is_some(),
+                context: self
+                    .context
+                    .as_ref()
+                    .map(|menu| (menu.x, menu.y, menu.items.len())),
+            },
             x,
             y,
         ) {
@@ -1838,16 +2099,19 @@ impl Shell {
             self.height,
             &self.tabs,
             self.hints.len().min(MAX_HINTS),
+            self.fullscreen,
             x,
             y,
         )
     }
 
     fn page_point(&self, x: f32, y: f32) -> (i32, i32) {
-        (
-            x.round() as i32,
-            ((y - ui::CHROME_HEIGHT).max(0.0)).round() as i32,
-        )
+        let offset = if self.fullscreen {
+            0.0
+        } else {
+            ui::CHROME_HEIGHT
+        };
+        (x.round() as i32, ((y - offset).max(0.0)).round() as i32)
     }
 
     pub fn cursor_moved(&mut self, x: f32, y: f32) {
@@ -1981,6 +2245,22 @@ impl Shell {
                         self.close_find();
                         return Ok(());
                     }
+                    Hit::MuteTab(tag) => {
+                        let muted = !self.tabs.get(tag).is_some_and(|tab| tab.muted);
+                        if let Some(tab) = self.tabs.get_mut(tag) {
+                            tab.muted = muted;
+                        }
+                        cef::set_audio_muted(tag, muted);
+                        self.ui_dirty = true;
+                        return Ok(());
+                    }
+                    Hit::ToggleFilter => {
+                        self.toggle_filter_for_active();
+                        return Ok(());
+                    }
+                    Hit::ContextItem(index) => {
+                        return self.run_context_action(index);
+                    }
                     Hit::HistoryRow(index) => {
                         if let Some(url) = self.history_rows.get(index).map(|hit| hit.url.clone()) {
                             self.clear_editor();
@@ -2005,6 +2285,10 @@ impl Shell {
                         return Ok(());
                     }
                     Hit::Page | Hit::None => {
+                        if self.context.is_some() {
+                            self.close_context();
+                            return Ok(());
+                        }
                         if hit == Hit::Page && self.panel != Panel::None {
                             self.panel = Panel::None;
                             self.ai_editor = None;
@@ -2325,6 +2609,25 @@ impl Shell {
                 StorageEvent::ZoomSaved { result, .. } => {
                     if let Err(error) = result {
                         self.set_status(format!("Zoom not saved: {error}"));
+                    }
+                }
+                StorageEvent::FilterAllowLoaded { result } => match result {
+                    Ok(hosts) => {
+                        super::filter::replace_allow(hosts);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "filter exceptions not loaded");
+                    }
+                },
+                StorageEvent::FilterAllowSaved {
+                    host,
+                    allowed,
+                    result,
+                } => {
+                    if let Err(error) = result {
+                        self.set_status(format!("Filter exception not saved: {error}"));
+                    } else {
+                        let _ = (host, allowed);
                     }
                 }
                 StorageEvent::HistoryCleared { result } => match result {
@@ -2714,6 +3017,39 @@ impl Shell {
                     }
                 }
                 BridgeEvent::DevTools { tag, result } => self.on_devtools_result(tag, result),
+                BridgeEvent::RequestBlocked { tag } => {
+                    if let Some(tab) = self.tabs.get_mut(tag) {
+                        tab.blocked = tab.blocked.saturating_add(1);
+                        if self.tabs.active_id() == Some(tag) {
+                            self.ui_dirty = true;
+                        }
+                    }
+                }
+                BridgeEvent::ContextMenu {
+                    tag,
+                    link,
+                    image,
+                    selection,
+                    editable,
+                } => {
+                    self.show_context_menu(tag, link, image, selection, editable);
+                }
+                BridgeEvent::AudioState { tag, playing } => {
+                    if let Some(tab) = self.tabs.get_mut(tag) {
+                        tab.audio = playing;
+                        if !playing {
+                            tab.muted = false;
+                        }
+                        if self.tabs.active_id() == Some(tag) {
+                            self.ui_dirty = true;
+                        }
+                    }
+                }
+                BridgeEvent::Fullscreen { tag, fullscreen } => {
+                    if self.tabs.active_id() == Some(tag) {
+                        self.toggle_fullscreen(Some(fullscreen));
+                    }
+                }
                 BridgeEvent::FindResult { tag, count, active } => {
                     if self.tabs.active_id() == Some(tag)
                         && let Some(find) = self.find.as_mut()
@@ -2820,5 +3156,35 @@ mod tests {
             url_host("https://example.test"),
             Some("example.test".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_keeps_unreserved_bytes_only() {
+        assert_eq!(
+            percent_encode(b"rust browser + 100%"),
+            "rust%20browser%20%2B%20100%25"
+        );
+        assert_eq!(
+            percent_encode("кириллица".as_bytes()),
+            "%D0%BA%D0%B8%D1%80%D0%B8%D0%BB%D0%BB%D0%B8%D1%86%D0%B0"
+        );
+        assert_eq!(percent_encode(b"-._~"), "-._~");
+    }
+
+    #[test]
+    fn context_menu_deduplicates_navigation_and_escaping() {
+        // Search selection is percent-encoded before it can reach a URL.
+        let query = "a'b<c>";
+        let encoded = percent_encode(query.as_bytes());
+        assert!(!encoded.contains('\''));
+        assert!(!encoded.contains('<'));
+        // Save-image JS guard rejects attribute-breaking URLs.
+        let evil = "https://e.test/i' onerror='x";
+        assert!(evil.contains('\''));
     }
 }

@@ -227,6 +227,21 @@ impl Profile {
         self.history()?.list_bookmarks(limit).await
     }
 
+    pub async fn set_filter_allow(
+        &self,
+        host: String,
+        allowed: bool,
+        at: i64,
+    ) -> StorageResult<()> {
+        self.history()?
+            .set_filter_allow(Self::normalize_host(&host)?, allowed, at)
+            .await
+    }
+
+    pub async fn filter_allow_list(&self) -> StorageResult<Vec<String>> {
+        self.history()?.filter_allow_list().await
+    }
+
     pub async fn close(self) -> StorageResult<()> {
         if let Some(storage) = self.storage {
             let checkpoint = storage.checkpoint().await;

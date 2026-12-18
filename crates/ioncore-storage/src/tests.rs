@@ -125,7 +125,7 @@ async fn wal_reopen_and_invalid_vectors_preserve_transaction()
         })
         .await?;
     assert!(matches!(
-        Storage::open(path, 3).await,
+        Storage::open(path, 4).await,
         Err(StorageError::Schema)
     ));
     db.checkpoint().await?;
@@ -429,5 +429,31 @@ async fn zoom_round_trip_and_panel_lists_are_ordered()
             .collect::<Vec<_>>(),
         vec!["first", "second"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn filter_allow_round_trip_and_v5_migration()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("browser.db");
+    let db = Storage::open(path.clone(), 2).await?;
+    db.set_filter_allow("doubleclick.net".into(), true, 10)
+        .await?;
+    db.set_filter_allow("adnxs.com".into(), true, 11).await?;
+    db.set_filter_allow("adnxs.com".into(), false, 12).await?;
+    assert!(matches!(
+        db.set_filter_allow("bad host".into(), true, 13).await,
+        Err(StorageError::Invalid(_))
+    ));
+    drop(db);
+    // Reopen: the v5 filter_allow table must survive and reject older schemas.
+    let reopened = Storage::open(path.clone(), 2).await?;
+    let hosts = reopened.filter_allow_list().await?;
+    assert_eq!(hosts, vec!["doubleclick.net".to_string()]);
+    assert!(matches!(
+        Storage::open(path, 4).await,
+        Err(StorageError::Schema)
+    ));
     Ok(())
 }

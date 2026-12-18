@@ -13,6 +13,9 @@ pub struct Tab {
     pub last_recorded_url: Option<String>,
     pub bookmarked: bool,
     pub pinned: bool,
+    pub audio: bool,
+    pub muted: bool,
+    pub blocked: u32,
 }
 
 impl Tab {
@@ -28,6 +31,9 @@ impl Tab {
             last_recorded_url: None,
             bookmarked: false,
             pinned: false,
+            audio: false,
+            muted: false,
+            blocked: 0,
         }
     }
 

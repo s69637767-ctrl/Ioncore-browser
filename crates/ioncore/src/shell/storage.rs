@@ -88,6 +88,14 @@ pub enum StorageEvent {
         host: String,
         result: Result<(), String>,
     },
+    FilterAllowLoaded {
+        result: Result<Vec<String>, String>,
+    },
+    FilterAllowSaved {
+        host: String,
+        allowed: bool,
+        result: Result<(), String>,
+    },
 }
 
 enum Request {
@@ -163,6 +171,12 @@ enum Request {
     SaveZoom {
         host: String,
         level: f64,
+    },
+    LoadFilterAllow,
+    SetFilterAllow {
+        host: String,
+        allowed: bool,
+        at: i64,
     },
     Close {
         done: SyncSender<Result<(), String>>,
@@ -314,6 +328,24 @@ impl StorageService {
             return false;
         }
         self.send(Request::LookupZoom { seq, host })
+    }
+
+    pub fn load_filter_allow(&self) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::LoadFilterAllow)
+    }
+
+    pub fn set_filter_allow(&self, host: String, allowed: bool) -> bool {
+        if self.private {
+            return false;
+        }
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_secs() as i64)
+            .unwrap_or(0);
+        self.send(Request::SetFilterAllow { host, allowed, at })
     }
 
     pub fn save_zoom(&self, host: String, level: f64) -> bool {
@@ -661,6 +693,30 @@ fn run(
                     None => Err("storage is closing".into()),
                 };
                 let _ = events.try_send(StorageEvent::ZoomSaved { host, result });
+            }
+            Request::LoadFilterAllow => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.filter_allow_list())
+                        .map_err(error_text),
+                    Some(_) => Err("filter exceptions disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::FilterAllowLoaded { result });
+            }
+            Request::SetFilterAllow { host, allowed, at } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.set_filter_allow(host.clone(), allowed, at))
+                        .map_err(error_text),
+                    Some(_) => Err("filter exceptions disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::FilterAllowSaved {
+                    host,
+                    allowed,
+                    result,
+                });
             }
             Request::Close { done } => {
                 let result = match profile.take() {

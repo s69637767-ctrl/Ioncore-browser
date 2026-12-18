@@ -55,6 +55,19 @@ typedef struct ioncore_cef_callbacks {
   // Find-in-page progress: |count| matches, |active| is the 1-based ordinal of
   // the selected match. |final| is set on the last update of a search pass.
   void (*on_find_result)(uint64_t tag, int count, int active, int final);
+  // Synchronous tracker/ads decision for |host| on the IO thread:
+  // non-zero cancels the request.
+  int (*on_filter_check)(const char* host);
+  // A request from this browser was blocked by the domain filter.
+  void (*on_request_blocked)(uint64_t tag);
+  // A context menu was requested; the native menu is suppressed. |selection|
+  // is the trimmed selection text (may be empty, capped).
+  void (*on_context_menu)(uint64_t tag, const char* link, const char* image,
+                          const char* selection, int editable);
+  // Audio started (|playing| is 1) or stopped on this browser.
+  void (*on_audio_state)(uint64_t tag, int playing);
+  // The page entered or left HTML5 fullscreen.
+  void (*on_fullscreen)(uint64_t tag, int fullscreen);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that
@@ -134,6 +147,8 @@ void ioncore_cef_stop_find(uint64_t tag);
 // Page zoom in Chromium zoom-level units (0 = 100%); one step is +-0.5.
 void ioncore_cef_set_zoom(uint64_t tag, double level);
 double ioncore_cef_get_zoom(uint64_t tag);
+// Mutes or unmutes all audio output for this browser.
+void ioncore_cef_set_audio_muted(uint64_t tag, int mute);
 
 int ioncore_cef_js_dialog_respond(uint64_t tag, uint64_t dialog_id, int accept,
                                   const char* text);

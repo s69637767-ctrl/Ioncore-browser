@@ -23,6 +23,8 @@ use winit::{
 use ioncore::shell::{browser::Shell, cef};
 #[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]
 use winit::event_loop::EventLoopProxy;
+#[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]
+use winit::window::Fullscreen;
 
 #[cfg(not(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64")))]
 pub fn run(
@@ -300,6 +302,11 @@ impl App {
         shell.handle_bridge_events()?;
         shell.poll_storage();
         shell.after_cef_work();
+        if let Some(window) = &self.window
+            && let Some(want) = shell.take_fullscreen_request()
+        {
+            window.set_fullscreen(want.then_some(Fullscreen::Borderless(None)));
+        }
         Ok(shell.smoke_complete())
     }
 

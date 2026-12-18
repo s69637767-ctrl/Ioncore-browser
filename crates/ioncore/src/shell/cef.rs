@@ -32,6 +32,11 @@ type OnPermissionDismissed = extern "C" fn(u64, u64);
 type OnJsDialog = extern "C" fn(u64, u64, c_int, *const c_char, *const c_char, *const c_char);
 type OnDevToolsResult = extern "C" fn(u64, *const c_char, *const c_char);
 type OnFindResult = extern "C" fn(u64, c_int, c_int, c_int);
+type OnFilterCheck = extern "C" fn(*const c_char) -> c_int;
+type OnRequestBlocked = extern "C" fn(u64);
+type OnContextMenu = extern "C" fn(u64, *const c_char, *const c_char, *const c_char, c_int);
+type OnAudioState = extern "C" fn(u64, c_int);
+type OnFullscreen = extern "C" fn(u64, c_int);
 
 #[repr(C)]
 struct Callbacks {
@@ -52,6 +57,11 @@ struct Callbacks {
     on_js_dialog_closed: OnBeforeClose,
     on_devtools_result: OnDevToolsResult,
     on_find_result: OnFindResult,
+    on_filter_check: OnFilterCheck,
+    on_request_blocked: OnRequestBlocked,
+    on_context_menu: OnContextMenu,
+    on_audio_state: OnAudioState,
+    on_fullscreen: OnFullscreen,
 }
 
 unsafe extern "C" {
@@ -125,6 +135,7 @@ unsafe extern "C" {
     fn ioncore_cef_stop_find(tag: u64);
     fn ioncore_cef_set_zoom(tag: u64, level: f64);
     fn ioncore_cef_get_zoom(tag: u64) -> f64;
+    fn ioncore_cef_set_audio_muted(tag: u64, mute: c_int);
 }
 
 #[derive(Debug)]
@@ -197,6 +208,24 @@ pub enum BridgeEvent {
         count: u32,
         active: u32,
     },
+    RequestBlocked {
+        tag: u64,
+    },
+    ContextMenu {
+        tag: u64,
+        link: String,
+        image: String,
+        selection: String,
+        editable: bool,
+    },
+    AudioState {
+        tag: u64,
+        playing: bool,
+    },
+    Fullscreen {
+        tag: u64,
+        fullscreen: bool,
+    },
     Failed {
         tag: u64,
         message: String,
@@ -234,6 +263,11 @@ static CALLBACKS: Callbacks = Callbacks {
     on_js_dialog_closed,
     on_devtools_result,
     on_find_result,
+    on_filter_check,
+    on_request_blocked,
+    on_context_menu,
+    on_audio_state,
+    on_fullscreen,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -422,6 +456,59 @@ extern "C" fn on_js_dialog(
 
 extern "C" fn on_js_dialog_closed(tag: u64) {
     push_event(BridgeEvent::JsDialogClosed { tag });
+}
+
+extern "C" fn on_filter_check(host: *const c_char) -> c_int {
+    // SAFETY: CEF passes a live NUL-terminated string for this callback.
+    let Some(host) = (unsafe { CStr::from_ptr(host) })
+        .to_str()
+        .ok()
+        .filter(|host| !host.is_empty())
+    else {
+        return 0;
+    };
+    i32::from(crate::shell::filter::decide(&host.to_ascii_lowercase()).blocked)
+}
+
+extern "C" fn on_request_blocked(tag: u64) {
+    push_event(BridgeEvent::RequestBlocked { tag });
+}
+
+extern "C" fn on_context_menu(
+    tag: u64,
+    link: *const c_char,
+    image: *const c_char,
+    selection: *const c_char,
+    editable: c_int,
+) {
+    let text = |raw: *const c_char| -> String {
+        // SAFETY: CEF guarantees live NUL-terminated strings for this callback.
+        unsafe { CStr::from_ptr(raw) }
+            .to_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    push_event(BridgeEvent::ContextMenu {
+        tag,
+        link: text(link),
+        image: text(image),
+        selection: text(selection),
+        editable: editable != 0,
+    });
+}
+
+extern "C" fn on_audio_state(tag: u64, playing: c_int) {
+    push_event(BridgeEvent::AudioState {
+        tag,
+        playing: playing != 0,
+    });
+}
+
+extern "C" fn on_fullscreen(tag: u64, fullscreen: c_int) {
+    push_event(BridgeEvent::Fullscreen {
+        tag,
+        fullscreen: fullscreen != 0,
+    });
 }
 
 extern "C" fn on_find_result(tag: u64, count: c_int, active: c_int, _final: c_int) {
@@ -787,6 +874,11 @@ pub fn find(tag: u64, text: &str, forward: bool, find_next: bool) -> bool {
 pub fn stop_find(tag: u64) {
     // SAFETY: pure scalar C ABI call on the UI thread.
     unsafe { ioncore_cef_stop_find(tag) };
+}
+
+pub fn set_audio_muted(tag: u64, mute: bool) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_set_audio_muted(tag, i32::from(mute)) };
 }
 
 pub fn set_zoom(tag: u64, level: f64) {

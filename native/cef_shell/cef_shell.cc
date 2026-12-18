@@ -22,6 +22,9 @@
 #include "include/cef_display_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
+#include "include/cef_context_menu_handler.h"
+#include "include/cef_request_handler.h"
+#include "include/cef_audio_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
@@ -432,9 +435,64 @@ class ShellDisplayHandler : public CefDisplayHandler {
     }
   }
 
+  void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser,
+                              bool fullscreen) override {
+    if (g_callbacks && g_callbacks->on_fullscreen) {
+      g_callbacks->on_fullscreen(tag_, fullscreen ? 1 : 0);
+    }
+  }
+
  private:
   const uint64_t tag_;
   IMPLEMENT_REFCOUNTING(ShellDisplayHandler);
+};
+
+// Reports page audio activity for the tab mute indicator. PCM packets are
+// discarded: the shell never renders audio itself, it only reflects state.
+class ShellAudioHandler : public CefAudioHandler {
+ public:
+  explicit ShellAudioHandler(uint64_t tag) : tag_(tag) {}
+
+  void OnAudioStreamStarted(CefRefPtr<CefBrowser> browser,
+                            const CefAudioParameters& params,
+                            int channels) override {
+    (void)browser;
+    (void)params;
+    (void)channels;
+    if (g_callbacks && g_callbacks->on_audio_state) {
+      g_callbacks->on_audio_state(tag_, 1);
+    }
+  }
+
+  void OnAudioStreamPacket(CefRefPtr<CefBrowser> browser,
+                           const float** data,
+                           int frames,
+                           int64_t pts) override {
+    (void)browser;
+    (void)data;
+    (void)frames;
+    (void)pts;
+  }
+
+  void OnAudioStreamStopped(CefRefPtr<CefBrowser> browser) override {
+    (void)browser;
+    if (g_callbacks && g_callbacks->on_audio_state) {
+      g_callbacks->on_audio_state(tag_, 0);
+    }
+  }
+
+  void OnAudioStreamError(CefRefPtr<CefBrowser> browser,
+                          const CefString& message) override {
+    (void)browser;
+    (void)message;
+    if (g_callbacks && g_callbacks->on_audio_state) {
+      g_callbacks->on_audio_state(tag_, 0);
+    }
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellAudioHandler);
 };
 
 class ShellDownloadHandler : public CefDownloadHandler {
@@ -643,6 +701,88 @@ class ShellJSDialogHandler : public CefJSDialogHandler {
   IMPLEMENT_REFCOUNTING(ShellJSDialogHandler);
 };
 
+// Forwards context-menu intent to the shell UI and suppresses the native menu.
+class ShellContextMenuHandler : public CefContextMenuHandler {
+ public:
+  explicit ShellContextMenuHandler(uint64_t tag) : tag_(tag) {}
+
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser,
+                           CefRefPtr<CefFrame> frame,
+                           CefRefPtr<CefContextMenuParams> params,
+                           CefRefPtr<CefMenuModel> model) override {
+    (void)frame;
+    model->Clear();
+    if (g_callbacks && g_callbacks->on_context_menu) {
+      const std::string link = params->GetLinkUrl().ToString();
+      const std::string image = params->GetMediaType() == CM_MEDIATYPE_IMAGE
+                                    ? params->GetSourceUrl().ToString()
+                                    : std::string();
+      const std::string selection = params->GetSelectionText().ToString();
+      g_callbacks->on_context_menu(
+          tag_, link.c_str(), image.c_str(),
+          selection.substr(0, 512).c_str(), params->IsEditable() ? 1 : 0);
+    }
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellContextMenuHandler);
+};
+
+// Cancels requests whose host matches the tracker/ads suffix set. The decision
+// itself is made in Rust through on_filter_check; blocked hits are counted per
+// browser tag on the shell side.
+class ShellRequestHandler : public CefRequestHandler,
+                            public CefResourceRequestHandler {
+ public:
+  explicit ShellRequestHandler(uint64_t tag) : tag_(tag) {}
+
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+      CefRefPtr<CefBrowser> browser,
+      CefRefPtr<CefFrame> frame,
+      CefRefPtr<CefRequest> request,
+      bool is_navigation,
+      bool is_download,
+      const CefString& request_initiator,
+      bool& disable_default_handling) override {
+    (void)browser;
+    (void)frame;
+    (void)request;
+    (void)is_navigation;
+    (void)is_download;
+    (void)request_initiator;
+    (void)disable_default_handling;
+    return this;
+  }
+
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser,
+                                   CefRefPtr<CefFrame> frame,
+                                   CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefCallback> callback) override {
+    (void)frame;
+    (void)callback;
+    if (!g_callbacks || !g_callbacks->on_filter_check) {
+      return RV_CONTINUE;
+    }
+    CefURLParts parts;
+    if (!CefParseURL(request->GetURL(), parts)) {
+      return RV_CONTINUE;
+    }
+    const std::string host = CefString(&parts.host).ToString();
+    if (host.empty() || g_callbacks->on_filter_check(host.c_str()) == 0) {
+      return RV_CONTINUE;
+    }
+    if (g_callbacks->on_request_blocked) {
+      g_callbacks->on_request_blocked(tag_);
+    }
+    return RV_CANCEL;
+  }
+
+ private:
+  const uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(ShellRequestHandler);
+};
+
 // Reports find-in-page progress from CefBrowserHost::Find() to the shell UI.
 class ShellFindHandler : public CefFindHandler {
  public:
@@ -672,7 +812,10 @@ class ShellClient : public CefClient {
         download_(new ShellDownloadHandler(tag)),
         permission_(new ShellPermissionHandler(tag)),
         jsdialog_(new ShellJSDialogHandler(tag)),
-        find_(new ShellFindHandler(tag)) {}
+        find_(new ShellFindHandler(tag)),
+        context_(new ShellContextMenuHandler(tag)),
+        request_(new ShellRequestHandler(tag)),
+        audio_(new ShellAudioHandler(tag)) {}
 
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return render_; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return life_; }
@@ -686,6 +829,13 @@ class ShellClient : public CefClient {
     return jsdialog_;
   }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return find_; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override {
+    return context_;
+  }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override {
+    return request_;
+  }
+  CefRefPtr<CefAudioHandler> GetAudioHandler() override { return audio_; }
 
  private:
   CefRefPtr<ShellRenderHandler> render_;
@@ -696,6 +846,9 @@ class ShellClient : public CefClient {
   CefRefPtr<ShellPermissionHandler> permission_;
   CefRefPtr<ShellJSDialogHandler> jsdialog_;
   CefRefPtr<ShellFindHandler> find_;
+  CefRefPtr<ShellContextMenuHandler> context_;
+  CefRefPtr<ShellRequestHandler> request_;
+  CefRefPtr<ShellAudioHandler> audio_;
   IMPLEMENT_REFCOUNTING(ShellClient);
 };
 
@@ -1260,6 +1413,14 @@ double ioncore_cef_get_zoom(uint64_t tag) {
     return 0.0;
   }
   return it->second->GetHost()->GetZoomLevel();
+}
+
+void ioncore_cef_set_audio_muted(uint64_t tag, int mute) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return;
+  }
+  it->second->GetHost()->SetAudioMuted(mute != 0);
 }
 
 int ioncore_cef_permission_respond(uint64_t tag, uint64_t prompt_id,

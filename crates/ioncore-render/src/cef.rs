@@ -94,6 +94,24 @@ fn duplicate(fd: i32) -> Result<OwnedFd, RenderError> {
 impl PaintInfo {
     fn descriptor(&self) -> Result<DmaBufDescriptor, RenderError> {
         let [width, height] = self.extra.coded_size;
+        static FIRST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        if FIRST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+            tracing::debug!(
+                "accelerated paint: {width}x{height} planes {} format {} modifier {:#x} queue_family {} stride {:?} offsets {:?}",
+                self.plane_count,
+                self.format,
+                self.modifier,
+                self.external_queue_family,
+                self.planes[..(self.plane_count.max(0) as usize).min(4)]
+                    .iter()
+                    .map(|p| p.stride)
+                    .collect::<Vec<_>>(),
+                self.planes[..(self.plane_count.max(0) as usize).min(4)]
+                    .iter()
+                    .map(|p| p.offset)
+                    .collect::<Vec<_>>(),
+            );
+        }
         if self.extra.size != size_of::<PaintExtra>()
             || width <= 0
             || height <= 0

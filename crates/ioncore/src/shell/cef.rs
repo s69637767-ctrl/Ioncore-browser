@@ -40,6 +40,7 @@ type OnFullscreen = extern "C" fn(u64, c_int);
 type OnResult = extern "C" fn(u64, c_int);
 type OnPageText = extern "C" fn(u64, *const c_char);
 type OnStatus = extern "C" fn(u64, *const c_char);
+type OnCpuPaint = extern "C" fn(u64, *const u8, c_int, c_int);
 
 #[repr(C)]
 struct Callbacks {
@@ -50,7 +51,7 @@ struct Callbacks {
     on_title_change: OnString,
     on_loading_state: OnLoading,
     on_accelerated_paint: OnPaint,
-    on_software_paint: OnBeforeClose,
+    on_cpu_paint: OnCpuPaint,
     on_popup: OnString,
     on_download_update: OnDownload,
     on_cache_cleared: OnCacheCleared,
@@ -146,10 +147,18 @@ unsafe extern "C" {
     fn ioncore_cef_print_pdf(tag: u64, path: *const c_char);
     fn ioncore_cef_clear_site(tag: u64, url: *const c_char);
     fn ioncore_cef_request_text(tag: u64);
+    fn ioncore_cef_invalidate(tag: u64);
+    fn ioncore_cef_set_cpu_paint(disabled: c_int);
 }
 
 #[derive(Debug)]
 pub enum BridgeEvent {
+    CpuPaint {
+        tag: u64,
+        width: usize,
+        height: usize,
+        data: Vec<u8>,
+    },
     Created {
         tag: u64,
         browser_id: u64,
@@ -279,7 +288,7 @@ static CALLBACKS: Callbacks = Callbacks {
     on_title_change,
     on_loading_state,
     on_accelerated_paint,
-    on_software_paint,
+    on_cpu_paint,
     on_popup,
     on_download_update,
     on_cache_cleared,
@@ -410,10 +419,24 @@ extern "C" fn on_accelerated_paint(tag: u64, element_type: c_int, info: *const c
     });
 }
 
-extern "C" fn on_software_paint(tag: u64) {
-    push_event(BridgeEvent::Failed {
+extern "C" fn on_cpu_paint(tag: u64, buffer: *const u8, width: c_int, height: c_int) {
+    let (width, height) = (width.max(0) as usize, height.max(0) as usize);
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4));
+    let data = match (buffer.is_null(), expected) {
+        (false, Some(expected)) => {
+            // SAFETY: CEF owns a live BGRA buffer of width*height*4 bytes for
+            // this callback only; copy it out before returning.
+            unsafe { std::slice::from_raw_parts(buffer, expected) }.to_vec()
+        }
+        _ => Vec::new(),
+    };
+    push_event(BridgeEvent::CpuPaint {
         tag,
-        message: "CEF fell back to software paint; leased accelerated OSR is required".into(),
+        width,
+        height,
+        data,
     });
 }
 
@@ -956,6 +979,17 @@ pub fn clear_site(tag: u64, url: &str) -> bool {
     // SAFETY: url is a live NUL-terminated UTF-8 string for the call.
     unsafe { ioncore_cef_clear_site(tag, url.as_ptr()) };
     true
+}
+
+/// Selects the software OnPaint path for browsers created afterwards.
+pub fn set_cpu_paint(disabled: bool) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_set_cpu_paint(i32::from(disabled)) };
+}
+
+pub fn invalidate(tag: u64) {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_invalidate(tag) };
 }
 
 pub fn request_text(tag: u64) {

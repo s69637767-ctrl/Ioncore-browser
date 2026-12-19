@@ -325,8 +325,10 @@ class ShellRenderHandler : public CefRenderHandler {
                const void* buffer,
                int width,
                int height) override {
-    if (g_callbacks && g_callbacks->on_software_paint) {
-      g_callbacks->on_software_paint(tag_);
+    (void)browser;
+    (void)dirty_rects;
+    if (type == PET_VIEW && g_callbacks && g_callbacks->on_cpu_paint) {
+      g_callbacks->on_cpu_paint(tag_, buffer, width, height);
     }
   }
 
@@ -1106,7 +1108,6 @@ class ShellApp : public CefApp, public CefBrowserProcessHandler {
     command_line->AppendSwitch("disable-software-rasterizer");
     command_line->AppendSwitchWithValue("use-gl", "angle");
     command_line->AppendSwitchWithValue("use-angle", "vulkan");
-    command_line->AppendSwitchWithValue("use-vulkan", "native");
     command_line->AppendSwitchWithValue("enable-features",
                                         "Vulkan,NetworkServiceInProcess2");
     command_line->AppendSwitchWithValue("disable-features",
@@ -1228,16 +1229,34 @@ void ioncore_cef_shutdown(void) {
   g_callbacks = nullptr;
 }
 
+// -1 = follow IONCORE_CPU_PAINT, 0 = shared textures, 1 = CPU paint.
+static int g_cpu_paint_runtime = -1;
+static const int g_cpu_paint_env = [] {
+  const char* mode = getenv("IONCORE_CPU_PAINT");
+  return (mode && strcmp(mode, "1") == 0) ? 1 : 0;
+}();
+
+int CpuPaintDisabled() {
+  return g_cpu_paint_runtime >= 0 ? g_cpu_paint_runtime : g_cpu_paint_env;
+}
+
+void ioncore_cef_set_cpu_paint(int disabled) {
+  g_cpu_paint_runtime = disabled != 0 ? 1 : 0;
+}
+
 int ioncore_cef_create_browser(uint64_t tag, int width, int height, float scale,
                                const char* url) {
   if (!g_callbacks || url == nullptr || g_browsers.count(tag)) {
     return 0;
   }
   g_views[tag] = View{width, height, scale > 0.0f ? scale : 1.0f};
+  // Shared (DMA-BUF) textures are the fast path; the CPU paint fallback is
+  // selected at runtime for drivers that export empty buffers.
+  const bool shared_textures = CpuPaintDisabled() == 0;
   CefWindowInfo window_info;
   window_info.SetAsWindowless(0);
   window_info.windowless_rendering_enabled = 1;
-  window_info.shared_texture_enabled = 1;
+  window_info.shared_texture_enabled = shared_textures ? 1 : 0;
   window_info.bounds = CefRect(0, 0, width, height);
   CefBrowserSettings browser_settings;
   browser_settings.windowless_frame_rate = 60;
@@ -1262,6 +1281,7 @@ void ioncore_cef_set_view(uint64_t tag, int width, int height, float scale) {
         host->NotifyScreenInfoChanged();
       }
       host->WasResized();
+      host->Invalidate(PET_VIEW);
     }
   }
 }
@@ -1307,6 +1327,12 @@ void ioncore_cef_stop(uint64_t tag) {
 void ioncore_cef_close(uint64_t tag, int force) {
   if (CefRefPtr<CefBrowserHost> host = HostFor(tag)) {
     host->CloseBrowser(force != 0);
+  }
+}
+
+void ioncore_cef_invalidate(uint64_t tag) {
+  if (CefRefPtr<CefBrowserHost> host = HostFor(tag)) {
+    host->Invalidate(PET_VIEW);
   }
 }
 

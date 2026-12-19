@@ -19,9 +19,9 @@ pub const TAB_GAP: f32 = 4.0;
 const TAB_MIN_WIDTH: f32 = 90.0;
 const TAB_MAX_WIDTH: f32 = 200.0;
 const NEW_TAB_WIDTH: f32 = 28.0;
-const ACTION_BUTTON_WIDTH: f32 = 28.0;
-const ACTION_BUTTON_STEP: f32 = 32.0;
-const ACTION_BUTTON_COUNT: usize = 3;
+const ACTION_BUTTON_WIDTH: f32 = 30.0;
+const ACTION_BUTTON_STEP: f32 = 34.0;
+const ACTION_BUTTON_COUNT: usize = 4;
 pub const PANEL_WIDTH: f32 = 520.0;
 pub const PANEL_ROW_HEIGHT: f32 = 24.0;
 pub const DOWNLOAD_PANEL_HEIGHT: f32 = 144.0;
@@ -126,6 +126,7 @@ pub enum Panel {
     Downloads,
     Ai,
     PageAi,
+    Settings,
     History,
     Bookmarks,
 }
@@ -326,6 +327,7 @@ fn crash_no_rect(banner: Rect) -> Rect {
 pub struct DiagView {
     pub fps: f64,
     pub frame_ms: f64,
+    pub cpu_paint: bool,
     pub completed: u64,
     pub unused: u64,
     pub quarantined: u64,
@@ -338,7 +340,12 @@ pub struct DiagView {
 impl DiagView {
     fn lines(&self) -> [String; 6] {
         [
-            format!("fps {:.1}  frame {:.1} ms", self.fps, self.frame_ms),
+            format!(
+                "fps {:.1}  frame {:.1} ms{}",
+                self.fps,
+                self.frame_ms,
+                if self.cpu_paint { "  CPU paint" } else { "" }
+            ),
             format!(
                 "leases ok {} unused {} quarantine {}",
                 self.completed, self.unused, self.quarantined
@@ -352,6 +359,51 @@ impl DiagView {
             String::new(),
         ]
     }
+}
+
+/// Settings panel geometry and hit-test.
+fn settings_rect(window_width: f32) -> Rect {
+    let width = 320.0f32.min((window_width - 16.0).max(240.0));
+    Rect {
+        x: 8.0,
+        y: CHROME_HEIGHT + 4.0,
+        width,
+        height: 236.0,
+    }
+}
+
+fn settings_row_rect(panel: Rect, index: usize) -> Rect {
+    Rect {
+        x: panel.x + 8.0,
+        y: panel.y + PANEL_HEADER_HEIGHT + 6.0 + index as f32 * 26.0,
+        width: panel.width - 16.0,
+        height: 22.0,
+    }
+}
+
+/// Hit-test for the settings panel rows.
+pub fn settings_hit_test(window_width: f32, x: f32, y: f32) -> Option<Hit> {
+    let panel = settings_rect(window_width);
+    if !panel.contains(x, y) {
+        return None;
+    }
+    if panel_close_rect(panel).contains(x, y) {
+        return Some(Hit::PanelClose);
+    }
+    for index in 0..7usize {
+        if settings_row_rect(panel, index).contains(x, y) {
+            return Some(match index {
+                0 => Hit::SettingsSearch,
+                1 => Hit::SettingsAi(0),
+                2 => Hit::SettingsAi(1),
+                3 => Hit::SettingsAi(2),
+                4 => Hit::SettingsBookmarks,
+                5 => Hit::SettingsDownloads,
+                _ => Hit::SettingsDiag,
+            });
+        }
+    }
+    Some(Hit::None)
 }
 
 /// Hit-test for the crash recovery banner.
@@ -500,7 +552,7 @@ fn panel_rect(window_width: f32, panel: Panel) -> Option<Rect> {
         Panel::None => return None,
         Panel::Downloads => (DOWNLOAD_PANEL_HEIGHT, PANEL_WIDTH),
         Panel::Ai => (AI_PANEL_HEIGHT, PANEL_WIDTH),
-        Panel::PageAi => return None,
+        Panel::PageAi | Panel::Settings => return None,
         Panel::History | Panel::Bookmarks => (LIST_PANEL_HEIGHT, PANEL_WIDTH.max(560.0)),
     };
     let width = width.min((window_width - 16.0).max(240.0));
@@ -606,6 +658,14 @@ pub enum Hit {
     BookmarkImport,
     RestoreSession,
     DismissRestore,
+    SettingsOpen,
+    SettingsSearch,
+    SettingsAi(u8),
+    SettingsBookmarks,
+    SettingsDownloads,
+    SettingsDiag,
+    SettingsClearData,
+    SettingsFullscreen,
     DownloadOpen(usize),
 }
 
@@ -669,7 +729,8 @@ pub fn hit_test(
                 return match index {
                     0 => Hit::Downloads,
                     1 => Hit::AiPanel,
-                    _ => Hit::ClearData,
+                    2 => Hit::ClearData,
+                    _ => Hit::SettingsOpen,
                 };
             }
         }
@@ -718,7 +779,7 @@ pub fn panel_hit_test(window_width: f32, panel: Panel, x: f32, y: f32) -> Option
         Panel::History | Panel::Bookmarks => {
             ((LIST_PANEL_HEIGHT - PANEL_HEADER_HEIGHT - 8.0) / PANEL_ROW_HEIGHT) as usize
         }
-        Panel::Ai | Panel::PageAi | Panel::None => 0,
+        Panel::Ai | Panel::PageAi | Panel::Settings | Panel::None => 0,
     };
     if y >= header_bottom && y < header_bottom + rows as f32 * PANEL_ROW_HEIGHT {
         let index = ((y - header_bottom) / PANEL_ROW_HEIGHT) as usize;
@@ -730,9 +791,12 @@ pub fn panel_hit_test(window_width: f32, panel: Panel, x: f32, y: f32) -> Option
         };
     }
     match panel {
-        Panel::None | Panel::Downloads | Panel::History | Panel::Bookmarks | Panel::PageAi => {
-            Some(Hit::None)
-        }
+        Panel::None
+        | Panel::Downloads
+        | Panel::History
+        | Panel::Bookmarks
+        | Panel::PageAi
+        | Panel::Settings => Some(Hit::None),
         Panel::Ai => {
             if ai_input_rect(window_width).contains(x, y) {
                 return Some(Hit::AiPrompt);
@@ -913,6 +977,9 @@ pub struct UiState<'a> {
     pub hover_url: Option<&'a str>,
     pub crash_banner: bool,
     pub diag: Option<DiagView>,
+    pub search_engine: &'a str,
+    pub ai_status: &'a [Option<String>; 3],
+    pub settings_editing: Option<(&'a str, &'a str, usize)>,
 }
 
 /// View model for the right-docked page AI panel.
@@ -1217,6 +1284,15 @@ pub fn build(
                 14.0,
                 TEXT,
             );
+        } else if address_text.is_empty() {
+            painter.text(
+                address_inner_x,
+                address.y,
+                address.height,
+                "Search or enter address",
+                14.0,
+                TEXT_DIM,
+            );
         } else {
             let visible = painter.elide(&address_text, 14.0, address_inner_width);
             painter.text(
@@ -1242,10 +1318,12 @@ pub fn build(
             );
         }
 
-        for (index, label) in ["DL", "AI", "CLR"].iter().enumerate() {
+        for (index, label) in ["Files", "AI", "Data", "Menu"].iter().enumerate() {
             let rect = action_button_rect(width, index);
-            let active_panel =
-                matches!((index, state.panel), (0, Panel::Downloads) | (1, Panel::Ai));
+            let active_panel = matches!(
+                (index, state.panel),
+                (0, Panel::Downloads) | (1, Panel::Ai) | (3, Panel::Settings)
+            );
             painter.rect(
                 rect,
                 if active_panel {
@@ -1255,7 +1333,7 @@ pub fn build(
                 },
                 1.0,
             );
-            let size = if label.len() > 2 { 10.0 } else { 12.0 };
+            let size = 11.0;
             let label_width = painter.measure(label, size);
             let text_x = rect.x + ((rect.width - label_width) * 0.5).max(2.0);
             painter.text(text_x, rect.y, rect.height, label, size, TEXT);
@@ -1302,6 +1380,79 @@ pub fn build(
                 11.0,
                 TEXT_DIM,
             );
+        }
+        if state.panel == Panel::Settings {
+            let panel = settings_rect(width);
+            painter.rect(panel, BG_HINT_SELECTED, 0.94);
+            painter.text(
+                panel.x + 8.0,
+                panel.y,
+                PANEL_HEADER_HEIGHT,
+                "Settings",
+                13.0,
+                TEXT,
+            );
+            let close = panel_close_rect(panel);
+            painter.text(
+                close.x + 4.0,
+                close.y,
+                close.height,
+                "\u{00d7}",
+                13.0,
+                TEXT_DIM,
+            );
+            let rows = [
+                format!("Search engine: {}", state.search_engine),
+                format!(
+                    "AI endpoint: {}",
+                    state.ai_status[0].as_deref().unwrap_or("not set")
+                ),
+                format!(
+                    "AI model: {}",
+                    state.ai_status[1].as_deref().unwrap_or("not set")
+                ),
+                format!(
+                    "AI key: {}",
+                    if state.ai_status[2].is_some() {
+                        "set"
+                    } else {
+                        "not set"
+                    }
+                ),
+                String::from("Open bookmarks (Ctrl+Shift+O)"),
+                String::from("Open downloads (Ctrl+J)"),
+                String::from("Engine diagnostics (Ctrl+Shift+M)"),
+            ];
+            for (index, label) in rows.iter().enumerate() {
+                let rect = settings_row_rect(panel, index);
+                painter.rect(rect, BG_ADDRESS, 1.0);
+                let visible = painter.elide(label, 12.0, (rect.width - 12.0).max(0.0));
+                painter.text(rect.x + 6.0, rect.y, rect.height, &visible, 12.0, TEXT);
+            }
+            if let Some((field, text, cursor)) = state.settings_editing {
+                let input = Rect {
+                    x: panel.x + 8.0,
+                    y: panel.y + panel.height - 30.0,
+                    width: panel.width - 16.0,
+                    height: 22.0,
+                };
+                painter.rect(input, BG_ADDRESS_EDIT, 1.0);
+                painter.text(input.x + 6.0, input.y - 16.0, 14.0, field, 11.0, TEXT_DIM);
+                let prefix = text.get(..cursor.min(text.len())).unwrap_or("");
+                let cursor_x = input.x + 6.0 + painter.measure(prefix, 12.0);
+                painter.rect(
+                    Rect {
+                        x: cursor_x.min(input.x + input.width - 4.0),
+                        y: input.y + 3.0,
+                        width: 1.5,
+                        height: input.height - 6.0,
+                    },
+                    ACCENT,
+                    1.0,
+                );
+                let visible = painter.elide(text, 12.0, (input.width - 12.0).max(0.0));
+                painter.text(input.x + 6.0, input.y, input.height, &visible, 12.0, TEXT);
+            }
         }
         if state.crash_banner {
             let banner = crash_banner_rect(width);
@@ -1497,6 +1648,7 @@ pub fn build(
                 Panel::Downloads => "Downloads",
                 Panel::Ai => "AI site rule",
                 Panel::PageAi => "AI page",
+                Panel::Settings => "Settings",
                 Panel::History => "History",
                 Panel::Bookmarks => "Bookmarks",
                 Panel::None => "",
@@ -1688,7 +1840,7 @@ pub fn build(
                     };
                     painter.text(panel.x + 8.0, panel.y + 140.0, 20.0, help, 11.0, TEXT_DIM);
                 }
-                Panel::PageAi | Panel::None => {}
+                Panel::PageAi | Panel::Settings | Panel::None => {}
             }
         }
     }
@@ -2060,6 +2212,9 @@ mod tests {
             hover_url: None,
             crash_banner: false,
             diag: None,
+            search_engine: "DuckDuckGo",
+            ai_status: &[None, None, None],
+            settings_editing: None,
         };
         let scene = build(1000.0, 700.0, &atlas, &state);
         let expected_top = 1.0 - 2.0 * CHROME_HEIGHT / 700.0;
@@ -2175,6 +2330,7 @@ mod diag_tests {
         let view = DiagView {
             fps: 59.97,
             frame_ms: 16.7,
+            cpu_paint: false,
             completed: 120,
             unused: 3,
             quarantined: 1,

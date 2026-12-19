@@ -192,6 +192,7 @@ pub(crate) fn copy_destination(
         dimension: wgpu::TextureDimension::D2,
         format: format.texture_format(),
         usage: wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],

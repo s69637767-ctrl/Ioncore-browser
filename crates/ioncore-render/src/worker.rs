@@ -23,6 +23,12 @@ pub enum Command {
     Resize(Extent),
     Redraw,
     Frame(NativeFrame),
+    /// Software BGRA frame from CEF OnPaint (CPU paint fallback).
+    CpuFrame {
+        width: u32,
+        height: u32,
+        data: std::sync::Arc<[u8]>,
+    },
     /// Register a trusted capture session against the advertised device epoch.
     BeginFrameSession {
         session: u64,
@@ -291,6 +297,14 @@ async fn run(
             Ok(Command::Frame(frame)) => {
                 accept_frame(frame, &gpu, &reaper, &mut gate, &mut pending)
             }
+            Ok(Command::CpuFrame {
+                width,
+                height,
+                data,
+            }) => {
+                upload_cpu_frame(&gpu, width, height, &data, &mut source);
+                redraw = true;
+            }
             Ok(Command::CapturePage { path }) => {
                 capture = Some(path);
                 redraw = true;
@@ -348,6 +362,14 @@ async fn run(
                 Ok(Command::Redraw) => redraw = true,
                 Ok(Command::Frame(frame)) => {
                     accept_frame(frame, &gpu, &reaper, &mut gate, &mut pending)
+                }
+                Ok(Command::CpuFrame {
+                    width,
+                    height,
+                    data,
+                }) => {
+                    upload_cpu_frame(&gpu, width, height, &data, &mut source);
+                    redraw = true;
                 }
                 Ok(Command::CapturePage { path }) => {
                     capture = Some(path);
@@ -631,6 +653,74 @@ async fn run(
         }
     }
     Ok(())
+}
+
+/// Uploads a software BGRA frame as the displayed page texture.
+fn upload_cpu_frame(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+    data: &[u8],
+    source: &mut Option<wgpu::Texture>,
+) {
+    let expected = usize::try_from(u64::from(width) * u64::from(height))
+        .ok()
+        .and_then(|pixels| pixels.checked_mul(4));
+    let Some(expected) = expected else { return };
+    if data.len() < expected {
+        return;
+    }
+    // wgpu requires 256-byte alignment for the copy pitch.
+    let row_bytes = usize::try_from(width).map_or(0, |width| width * 4);
+    let aligned_pitch = row_bytes.div_ceil(256) * 256;
+    let height_usize = usize::try_from(height).unwrap_or(0);
+    let upload: std::borrow::Cow<'_, [u8]> = if aligned_pitch == row_bytes {
+        std::borrow::Cow::Borrowed(data)
+    } else {
+        let mut padded = vec![0u8; aligned_pitch * height_usize];
+        for row in 0..height_usize {
+            let from = row * row_bytes;
+            let to = row * aligned_pitch;
+            padded[to..to + row_bytes].copy_from_slice(&data[from..from + row_bytes]);
+        }
+        std::borrow::Cow::Owned(padded)
+    };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        label: Some("cpu paint frame"),
+    });
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &upload,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(u32::try_from(aligned_pitch).unwrap_or(0)),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    *source = Some(texture);
 }
 
 fn accept_frame(

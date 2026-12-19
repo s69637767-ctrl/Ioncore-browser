@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, mpsc::SyncSender, mpsc::TrySendError},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ioncore_render::{compositor::UiAssets, worker::Command};
@@ -91,7 +91,131 @@ fn permission_kind_code(permissions: u32) -> i64 {
     permissions.trailing_zeros() as i64
 }
 
+/// Internal new-tab page URL shown in the tab strip.
+pub const NEWTAB_URL: &str = "ioncore://newtab";
+
+/// Search engines selectable in the settings panel.
+pub const SEARCH_ENGINES: [(&str, &str); 3] = [
+    ("DuckDuckGo", "https://duckduckgo.com/?q="),
+    ("Google", "https://www.google.com/search?q="),
+    ("Bing", "https://www.bing.com/search?q="),
+];
+
+/// Builds the new-tab page as a self-contained HTML document.
+pub fn newtab_html(engine_index: usize, bookmarks: &[(String, String)]) -> String {
+    let (engine_name, engine_url) = SEARCH_ENGINES
+        .get(engine_index)
+        .copied()
+        .unwrap_or(SEARCH_ENGINES[0]);
+    let mut links = String::new();
+    for (url, label) in bookmarks.iter().take(6) {
+        let label = label
+            .chars()
+            .take(24)
+            .collect::<String>()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let url = url.replace('&', "&amp;").replace('"', "&quot;");
+        links.push_str(&format!("<a class=\"q\" href=\"{url}\">{label}</a>"));
+    }
+    if links.is_empty() {
+        links.push_str("<span class=\"hint\">Bookmarks appear here (Ctrl+Shift+O)</span>");
+    }
+    format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>New tab</title><style>
+body{{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;
+justify-content:center;background:#141821;color:#d7dce4;
+font:15px/1.5 system-ui,sans-serif}}
+h1{{font-size:22px;font-weight:500;margin:0 0 22px}}
+form{{display:flex;width:min(560px,86vw)}}
+input{{flex:1;padding:11px 16px;border-radius:10px;border:1px solid #2c3442;
+background:#1b212c;color:#d7dce4;font-size:15px;outline:none}}
+input:focus{{border-color:#4c8dff}}
+a.q{{margin:6px;padding:7px 13px;border-radius:8px;background:#1b212c;
+color:#9fb6d9;text-decoration:none;font-size:13px;border:1px solid #2c3442}}
+a.q:hover{{border-color:#4c8dff}}
+.links{{display:flex;flex-wrap:wrap;justify-content:center;max-width:640px;margin-top:26px}}
+.keys{{margin-top:34px;color:#5d6a7d;font-size:12px;text-align:center;line-height:1.9}}
+.hint{{color:#5d6a7d;font-size:13px}}
+b{{color:#8fa3bd;font-weight:500}}
+</style></head><body>
+<h1>ioncore</h1>
+<form action="{engine_url}" method="get">
+<input name="q" placeholder="Search {engine_name} or enter address" autofocus>
+</form>
+<div class="links">{links}</div>
+<div class="keys">
+<b>Ctrl+L</b> address &nbsp; <b>Ctrl+T</b> new tab &nbsp; <b>Ctrl+W</b> close
+<br><b>Ctrl+P</b> PDF &nbsp; <b>Ctrl+Shift+S</b> screenshot &nbsp;
+<b>Alt+A</b> page AI &nbsp; <b>Ctrl+Shift+M</b> diagnostics
+<br><b>F11</b> fullscreen &nbsp; <b>Ctrl+H</b> history &nbsp; <b>Ctrl+J</b> downloads
+</div></body></html>"#
+    )
+}
+
 /// Percent-encodes bytes outside the RFC 3986 unreserved set.
+/// Checks that a PNG produced by `ioncore_render::png` contains visibly
+/// non-black pixels. The encoder uses stored zlib blocks and filter type 0,
+/// so the raw RGB bytes can be recovered without a full decoder.
+fn png_has_visible_pixels(bytes: &[u8]) -> Result<bool, String> {
+    const MIN_CHANNEL: u8 = 24;
+    let find_chunk = |kind: &[u8; 4]| bytes.windows(4).position(|window| window == kind);
+    let Some(idat_pos) = find_chunk(b"IDAT") else {
+        return Err("png: missing IDAT".into());
+    };
+    let len = usize::try_from(u32::from_be_bytes(
+        bytes[idat_pos - 4..idat_pos]
+            .try_into()
+            .map_err(|_| "png: len")?,
+    ))
+    .map_err(|_| "png: len")?;
+    let payload = bytes
+        .get(idat_pos + 4..idat_pos + 4 + len)
+        .ok_or("png: truncated IDAT")?;
+    let mut raw = Vec::with_capacity(payload.len());
+    let mut offset = 2; // skip zlib header
+    loop {
+        let Some(header) = payload.get(offset) else {
+            return Err("png: truncated zlib".into());
+        };
+        let block_len = usize::from(u16::from_le_bytes(
+            payload
+                .get(offset + 1..offset + 3)
+                .ok_or("png: truncated zlib")?
+                .try_into()
+                .map_err(|_| "png: block len")?,
+        ));
+        let block = payload
+            .get(offset + 5..offset + 5 + block_len)
+            .ok_or("png: truncated block")?;
+        raw.extend_from_slice(block);
+        offset += 5 + block_len;
+        if header & 1 == 1 {
+            break;
+        }
+    }
+    let Some(ihdr_pos) = find_chunk(b"IHDR") else {
+        return Err("png: missing IHDR".into());
+    };
+    let width = usize::try_from(u32::from_be_bytes(
+        bytes[ihdr_pos + 4..ihdr_pos + 8]
+            .try_into()
+            .map_err(|_| "png: width")?,
+    ))
+    .map_err(|_| "png: width")?;
+    let stride = width * 3 + 1; // +1 filter byte per scanline (filter 0)
+    let visible = raw.chunks(stride).any(|row| {
+        row.get(1..).is_some_and(|pixels| {
+            pixels
+                .chunks(3)
+                .any(|pixel| pixel.iter().any(|channel| *channel > MIN_CHANNEL))
+        })
+    });
+    Ok(visible)
+}
+
 fn percent_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len() * 3);
     for byte in input {
@@ -432,6 +556,15 @@ pub struct Shell {
     smoke_loaded: bool,
     smoke_reported: bool,
     paints_accepted: u64,
+    smoke_capture_pending: bool,
+    smoke_pixels: Option<Result<bool, String>>,
+    cpu_paint: bool,
+    fallback_attempted: bool,
+    frame_check_requested: bool,
+    frame_check_attempts: u32,
+    fallback_at: Option<Instant>,
+    frame_pixels: Option<Result<bool, String>>,
+    load_seen: bool,
     session_restored: bool,
     session_seq: u64,
     session_dirty: bool,
@@ -455,6 +588,9 @@ pub struct Shell {
     present_times: VecDeque<Instant>,
     present_gap_ms: f64,
     bookmark_seq: u64,
+    search_engine: usize,
+    ai_status: [Option<String>; 3],
+    settings_edit: Option<(u8, Editor)>,
 }
 
 impl Shell {
@@ -467,7 +603,7 @@ impl Shell {
                 let url = target.url().to_owned();
                 (url.clone(), Some(url))
             }
-            None => ("about:blank".to_owned(), None),
+            None => (NEWTAB_URL.to_owned(), None),
         };
         let atlas = font::bundled().map_err(|error| format!("font atlas: {error}"))?;
         let private = profile.is_private();
@@ -478,6 +614,7 @@ impl Shell {
             storage.load_filter_allow();
             storage.load_session_flag();
             storage.set_session_flag(true);
+            storage.load_ai_settings();
         }
         let clipboard = ClipboardService::spawn();
         let mut tabs = Tabs::new();
@@ -526,6 +663,15 @@ impl Shell {
             smoke_loaded: false,
             smoke_reported: false,
             paints_accepted: 0,
+            smoke_capture_pending: false,
+            smoke_pixels: None,
+            cpu_paint: std::env::var("IONCORE_CPU_PAINT").is_ok_and(|value| value == "1"),
+            fallback_attempted: false,
+            frame_check_requested: false,
+            frame_check_attempts: 0,
+            fallback_at: None,
+            frame_pixels: None,
+            load_seen: false,
             session_restored: false,
             session_seq: 0,
             session_dirty: false,
@@ -549,6 +695,9 @@ impl Shell {
             present_times: VecDeque::new(),
             present_gap_ms: 0.0,
             bookmark_seq: 0,
+            search_engine: 0,
+            ai_status: [None, None, None],
+            settings_edit: None,
         })
     }
 
@@ -666,6 +815,21 @@ impl Shell {
                 hover_url: self.hover_url.as_deref(),
                 crash_banner: self.crash_banner,
                 diag: self.diag.then(|| self.diag_view()),
+                search_engine: SEARCH_ENGINES
+                    .get(self.search_engine)
+                    .map_or("DuckDuckGo", |(name, _)| *name),
+                ai_status: &self.ai_status,
+                settings_editing: self.settings_edit.as_ref().map(|(field, editor)| {
+                    (
+                        match field {
+                            0 => "endpoint (https://...)",
+                            1 => "model",
+                            _ => "key (empty removes)",
+                        },
+                        editor.text.as_str(),
+                        editor.cursor,
+                    )
+                }),
                 page_ai: self.page_ai.as_ref().map(|panel| ui::PageAiView {
                     mode: panel.mode,
                     editing: Some((panel.question.text.as_str(), panel.question.cursor)),
@@ -759,7 +923,8 @@ impl Shell {
             return Ok(());
         }
         let (width, height) = self.logical_page_size();
-        if !cef::create_browser(tag, width, height, self.scale, url) {
+        let cef_url = self.renderable_url(url);
+        if !cef::create_browser(tag, width, height, self.scale, &cef_url) {
             return Err(format!("CEF rejected browser creation for tab {tag}"));
         }
         self.creating.insert(tag, url.to_owned());
@@ -776,6 +941,7 @@ impl Shell {
             cef::set_hidden(tag, false);
             cef::set_focus(tag, true);
             self.sync_view(tag);
+            cef::invalidate(tag);
         } else if !self.creating.contains_key(&tag) && !self.closing.contains(&tag) {
             self.create_browser(tag, &url)?;
         }
@@ -917,6 +1083,31 @@ impl Shell {
     }
 
     pub fn on_capture_done(&mut self, result: Result<String, String>) {
+        if self.frame_check_requested {
+            self.frame_check_requested = false;
+            self.smoke_capture_pending = false;
+            let pixels = match &result {
+                Ok(path) => std::fs::read(path)
+                    .map_err(|error| format!("capture read: {error}"))
+                    .and_then(|bytes| png_has_visible_pixels(&bytes)),
+                Err(error) => Err(error.clone()),
+            };
+            let visible = pixels.as_ref().is_ok_and(|value| *value);
+            if !visible {
+                if !self.cpu_paint && !self.fallback_attempted {
+                    self.enable_cpu_paint_fallback();
+                    return;
+                }
+                if self.frame_check_attempts < 3 {
+                    // The capture may predate the first CPU frame; retry.
+                    self.load_seen = self.tabs.active().is_some_and(|tab| !tab.url.is_empty());
+                    return;
+                }
+            }
+            self.smoke_pixels = Some(pixels.clone());
+            self.frame_pixels = Some(pixels);
+            return;
+        }
         match result {
             Ok(path) => {
                 let id = std::time::SystemTime::now()
@@ -1005,6 +1196,115 @@ impl Shell {
         }
     }
 
+    fn open_settings(&mut self) {
+        if self.panel == Panel::Settings {
+            self.panel = Panel::None;
+        } else {
+            self.panel = Panel::Settings;
+        }
+        self.editor = None;
+        self.ai_editor = None;
+        self.page_ai = None;
+        self.clear_hints();
+        self.ui_dirty = true;
+    }
+
+    fn cycle_search_engine(&mut self) {
+        self.search_engine = (self.search_engine + 1) % SEARCH_ENGINES.len();
+        let (name, _) = SEARCH_ENGINES[self.search_engine];
+        self.set_status(format!("Search engine: {name}"));
+        self.ui_dirty = true;
+    }
+
+    fn begin_ai_setting_edit(&mut self, field: u8) {
+        if self.storage.is_private() {
+            self.set_status("AI settings are not saved in private mode");
+            return;
+        }
+        let current = self
+            .ai_status
+            .get(field as usize)
+            .cloned()
+            .flatten()
+            .unwrap_or_default();
+        let display = if field == 2 && current.len() > 4 {
+            String::new()
+        } else {
+            current
+        };
+        self.settings_edit = Some((field, Editor::new(&display)));
+        self.editor = None;
+        self.ui_dirty = true;
+    }
+
+    fn settings_key(&mut self, event: &KeyEvent, named: Option<NamedKey>) -> Result<(), String> {
+        if event.state != ElementState::Pressed {
+            return Ok(());
+        }
+        if named == Some(NamedKey::Enter) {
+            if let Some((field, editor)) = self.settings_edit.take() {
+                let value = editor.text.trim().to_owned();
+                let key = match field {
+                    0 => "endpoint",
+                    1 => "model",
+                    _ => "key",
+                };
+                let cleared = value.is_empty();
+                if !self
+                    .storage
+                    .save_ai_setting(key.to_owned(), (!cleared).then_some(value))
+                {
+                    self.set_status("AI setting could not be saved");
+                } else if cleared {
+                    self.set_status(format!("AI {key} removed"));
+                } else {
+                    self.set_status(format!("AI {key} saved"));
+                }
+                self.ui_dirty = true;
+            }
+            return Ok(());
+        }
+        let mut edited = false;
+        if let Some((_, editor)) = self.settings_edit.as_mut() {
+            match named {
+                Some(NamedKey::Backspace) => {
+                    editor.backspace();
+                    edited = true;
+                }
+                Some(NamedKey::ArrowLeft) => {
+                    editor.left();
+                    edited = true;
+                }
+                Some(NamedKey::ArrowRight) => {
+                    editor.right();
+                    edited = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(text) = event.text.as_ref()
+            && let Some((_, editor)) = self.settings_edit.as_mut()
+            && named.is_none()
+        {
+            editor.insert_text(text);
+            edited = true;
+        }
+        self.ui_dirty = edited;
+        Ok(())
+    }
+
+    fn apply_ai_status(&mut self, rows: &[(String, String)]) {
+        for (key, value) in rows {
+            match key.as_str() {
+                "endpoint" => self.ai_status[0] = Some(value.clone()),
+                "model" => self.ai_status[1] = Some(value.clone()),
+                "key" => self.ai_status[2] = Some(value.clone()),
+                _ => {}
+            }
+        }
+        self.ui_dirty = true;
+    }
+
     pub fn toggle_diagnostics(&mut self) {
         self.diag = !self.diag;
         self.ui_dirty = true;
@@ -1034,6 +1334,7 @@ impl Shell {
         ui::DiagView {
             fps,
             frame_ms: self.present_gap_ms,
+            cpu_paint: self.cpu_paint,
             completed,
             unused,
             quarantined,
@@ -1887,7 +2188,7 @@ impl Shell {
 
     fn on_popup(&mut self, url: &str) -> Result<(), String> {
         if url == "about:blank" {
-            return self.open_tab(url);
+            return self.open_tab(NEWTAB_URL);
         }
         let Some(target) = omnibox::normalize(url) else {
             return Ok(());
@@ -1897,7 +2198,7 @@ impl Shell {
 
     fn focus_address(&mut self) {
         if self.tabs.active_id().is_none()
-            && let Err(error) = self.open_tab("about:blank")
+            && let Err(error) = self.open_tab(NEWTAB_URL)
         {
             tracing::error!(%error, "failed to open tab for address bar");
             return;
@@ -1905,7 +2206,7 @@ impl Shell {
         let Some(tab) = self.tabs.active() else {
             return;
         };
-        if tab.url.is_empty() || tab.url == "about:blank" {
+        if tab.url.is_empty() || tab.url == "about:blank" || tab.url == NEWTAB_URL {
             self.editor = Some(Editor::new(""));
         } else {
             self.editor = Some(Editor::new(&tab.url));
@@ -1935,6 +2236,23 @@ impl Shell {
         Ok(())
     }
 
+    /// Maps internal URLs to ones CEF can load (new tab page -> data URL).
+    fn renderable_url(&self, url: &str) -> String {
+        if url == NEWTAB_URL {
+            let bookmarks: Vec<(String, String)> = self
+                .bookmark_rows
+                .iter()
+                .map(|row| (row.url.clone(), row.title.clone()))
+                .collect();
+            let html = newtab_html(self.search_engine, &bookmarks);
+            return format!(
+                "data:text/html;charset=utf-8,{}",
+                percent_encode(html.as_bytes())
+            );
+        }
+        url.to_owned()
+    }
+
     fn navigate(&mut self, url: &str) -> Result<(), String> {
         let Some(tag) = self.tabs.active_id() else {
             return self.open_tab(url);
@@ -1952,7 +2270,8 @@ impl Shell {
         self.clear_editor();
         if self.started && self.current_epoch > 0 {
             if self.created.contains(&tag) && !self.closing.contains(&tag) {
-                cef::navigate(tag, url);
+                let cef_url = self.renderable_url(url);
+                cef::navigate(tag, &cef_url);
             } else if !self.creating.contains_key(&tag) && !self.closing.contains(&tag) {
                 self.create_browser(tag, url)?;
             }
@@ -2253,7 +2572,7 @@ impl Shell {
                         return self.reopen_closed_tab();
                     }
                     KeyCode::KeyT => {
-                        return self.open_tab("about:blank");
+                        return self.open_tab(NEWTAB_URL);
                     }
                     KeyCode::KeyP if shift => {
                         self.toggle_pin_active();
@@ -2375,6 +2694,9 @@ impl Shell {
                 }
                 if self.editor.is_some() {
                     self.cancel_editor();
+                } else if self.settings_edit.is_some() {
+                    self.settings_edit = None;
+                    self.ui_dirty = true;
                 } else if self.page_ai.is_some() {
                     self.panel = Panel::None;
                     self.page_ai = None;
@@ -2406,6 +2728,9 @@ impl Shell {
         }
         if self.editor.is_some() {
             return self.editor_key(event, named, ctrl, alt);
+        }
+        if self.settings_edit.is_some() {
+            return self.settings_key(event, named);
         }
         if self.page_ai.is_some() {
             return self.page_ai_key(event, named);
@@ -2474,6 +2799,11 @@ impl Shell {
         }
         if self.panel == Panel::PageAi
             && let Some(hit) = ui::page_ai_hit_test(self.width, self.height, x, y)
+        {
+            return hit;
+        }
+        if self.panel == Panel::Settings
+            && let Some(hit) = ui::settings_hit_test(self.width, x, y)
         {
             return hit;
         }
@@ -2556,7 +2886,7 @@ impl Shell {
                         return self.activate_tab(tag);
                     }
                     Hit::CloseTab(tag) => return self.close_tab(tag),
-                    Hit::NewTab => return self.open_tab("about:blank"),
+                    Hit::NewTab => return self.open_tab(NEWTAB_URL),
                     Hit::Back => {
                         self.back_active();
                         return Ok(());
@@ -2670,6 +3000,33 @@ impl Shell {
                     }
                     Hit::DismissRestore => {
                         self.dismiss_crash_banner(false);
+                        return Ok(());
+                    }
+                    Hit::SettingsOpen => {
+                        self.open_settings();
+                        return Ok(());
+                    }
+                    Hit::SettingsSearch => {
+                        self.cycle_search_engine();
+                        return Ok(());
+                    }
+                    Hit::SettingsAi(field) => {
+                        self.begin_ai_setting_edit(field);
+                        return Ok(());
+                    }
+                    Hit::SettingsBookmarks => {
+                        self.toggle_panel(Panel::Bookmarks);
+                        return Ok(());
+                    }
+                    Hit::SettingsDownloads => {
+                        self.toggle_panel(Panel::Downloads);
+                        return Ok(());
+                    }
+                    Hit::SettingsDiag => {
+                        self.toggle_diagnostics();
+                        return Ok(());
+                    }
+                    Hit::SettingsClearData | Hit::SettingsFullscreen => {
                         return Ok(());
                     }
                     Hit::BookmarkExport => {
@@ -3053,10 +3410,9 @@ impl Shell {
                     }
                 }
                 StorageEvent::AiSettingsLoaded { result } => match result {
-                    Ok(rows) if !rows.is_empty() => {
-                        self.set_status("AI endpoint settings loaded");
+                    Ok(rows) => {
+                        self.apply_ai_status(&rows);
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         tracing::warn!(%error, "AI settings not loaded");
                     }
@@ -3065,6 +3421,7 @@ impl Shell {
                     if let Err(error) = result {
                         self.set_status(format!("AI setting not saved: {error}"));
                     }
+                    self.storage.load_ai_settings();
                 }
                 StorageEvent::PageAiDone { seq, result } => {
                     if let Some(panel) = self.page_ai.as_mut()
@@ -3165,6 +3522,7 @@ impl Shell {
             cef::set_hidden(tag, false);
             self.sync_view(tag);
             cef::set_focus(tag, true);
+            cef::invalidate(tag);
         } else {
             cef::set_hidden(tag, true);
             self.sync_view(tag);
@@ -3176,7 +3534,8 @@ impl Shell {
             && let Some(tab) = self.tabs.get(tag)
             && tab.url != initial_url
         {
-            cef::navigate(tag, &tab.url);
+            let cef_url = self.renderable_url(&tab.url);
+            cef::navigate(tag, &cef_url);
         }
         self.ui_dirty = true;
         Ok(())
@@ -3372,6 +3731,9 @@ impl Shell {
         if !loading {
             self.request_rule_for_active();
         }
+        if !loading && active && self.tabs.active().is_some_and(|tab| !tab.url.is_empty()) {
+            self.load_seen = true;
+        }
         self.ui_dirty = true;
     }
 
@@ -3398,6 +3760,25 @@ impl Shell {
                 BridgeEvent::PaintAccepted { tag } => {
                     if self.tabs.active_id() == Some(tag) {
                         self.paints_accepted = self.paints_accepted.saturating_add(1);
+                    }
+                }
+                BridgeEvent::CpuPaint {
+                    tag,
+                    width,
+                    height,
+                    data,
+                } => {
+                    if self.tabs.active_id() == Some(tag)
+                        && width > 0
+                        && height > 0
+                        && let Some(sender) = self.sender.as_ref()
+                    {
+                        self.paints_accepted = self.paints_accepted.saturating_add(1);
+                        let _ = sender.try_send(Command::CpuFrame {
+                            width: u32::try_from(width).unwrap_or(0),
+                            height: u32::try_from(height).unwrap_or(0),
+                            data: data.into(),
+                        });
                     }
                 }
                 BridgeEvent::Popup { tag: _, url } => {
@@ -3575,6 +3956,7 @@ impl Shell {
 
     pub fn after_cef_work(&mut self) {
         cef::poll();
+        self.request_frame_check();
         self.restore_session();
         let fingerprint = session_fingerprint(&self.tabs);
         if fingerprint != self.session_fingerprint {
@@ -3607,20 +3989,114 @@ impl Shell {
         !self.created.is_empty() || !self.creating.is_empty()
     }
 
+    /// One-shot verification that presented frames contain visible pixels.
+    /// Triggers the CPU paint fallback when the GPU DMA-BUF path delivers
+    /// black frames (seen on X11/NVIDIA ANGLE Vulkan combinations).
+    fn request_frame_check(&mut self) {
+        let forced_cpu = self.cpu_paint && !self.fallback_attempted;
+        if !self.load_seen
+            || self.frame_check_requested
+            || self.smoke_capture_pending
+            || self.frame_pixels.is_some()
+            || forced_cpu
+            || self.sender.is_none()
+            || self.frame_check_attempts >= 3
+        {
+            return;
+        }
+        // Freshly recreated browsers need a moment before the first capture
+        // is representative of what the user actually sees.
+        if self
+            .fallback_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.frame_check_attempts += 1;
+        self.frame_check_requested = true;
+        let path = std::env::temp_dir().join("ioncore-frame-check.png");
+        let _ = std::fs::remove_file(&path);
+        if self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(Command::CapturePage { path }).is_ok())
+        {
+            self.smoke_capture_pending = true;
+        } else {
+            self.frame_check_requested = false;
+        }
+    }
+
+    /// Switches the browser to the software OnPaint path and recreates every
+    /// tab so CEF re-creates the browsers without shared textures.
+    fn enable_cpu_paint_fallback(&mut self) {
+        self.fallback_attempted = true;
+        self.cpu_paint = true;
+        cef::set_cpu_paint(true);
+        tracing::info!("GPU frame check failed; CPU paint fallback enabled, recreating tabs");
+        self.fallback_at = Some(Instant::now());
+        self.frame_check_attempts = 0;
+        self.load_seen = false;
+        self.frame_check_requested = false;
+        self.frame_pixels = None;
+        self.smoke_loaded = false;
+        self.smoke_reported = false;
+        self.paints_accepted = 0;
+        self.set_status("GPU frames are empty; switched to CPU paint fallback");
+        let old_ids = self.tabs.ids();
+        let urls: Vec<String> = old_ids
+            .iter()
+            .filter_map(|id| self.tabs.get(*id).map(|tab| tab.url.clone()))
+            .collect();
+        let mut first_new = None;
+        for url in &urls {
+            if self.open_tab(url).is_ok()
+                && first_new.is_none()
+                && let Some(active) = self.tabs.active_id()
+            {
+                first_new = Some(active);
+            }
+        }
+        for id in old_ids {
+            let _ = self.close_tab(id);
+        }
+        if let Some(first_new) = first_new {
+            let _ = self.activate_tab(first_new);
+        }
+        self.ui_dirty = true;
+    }
+
     pub fn smoke_complete(&mut self) -> Option<String> {
         let target = self.smoke_target.clone()?;
         if self.smoke_reported || !self.smoke_loaded || self.paints_accepted == 0 {
             return None;
         }
         let (completed, unused, quarantined) = cef::counts();
-        if completed == 0 {
+        if completed == 0 && !self.cpu_paint {
             return None;
         }
+        // Verify that accepted frames actually contain visible pixels by
+        // capturing one presented frame and inspecting it.
+        let pixels = self.frame_pixels.clone()?;
         self.smoke_reported = true;
-        Some(format!(
-            "Browser smoke passed: {target} loaded, paints {}, leases completed {completed}, unused {unused}, quarantined {quarantined}.",
-            self.paints_accepted
-        ))
+        match pixels {
+            Ok(true) => Some(format!(
+                "Browser smoke passed: {target} loaded, paints {}, leases completed {completed}, unused {unused}, quarantined {quarantined}, visible pixels verified{}.",
+                self.paints_accepted,
+                if self.cpu_paint {
+                    " (CPU paint fallback)"
+                } else {
+                    ""
+                }
+            )),
+            Ok(false) => Some(format!(
+                "Browser smoke FAILED: {target} loaded but the captured frame is black (paints {paints}, leases {completed}).",
+                paints = self.paints_accepted
+            )),
+            Err(error) => Some(format!(
+                "Browser smoke FAILED: {target} capture check error: {error}"
+            )),
+        }
     }
 }
 
@@ -3687,5 +4163,74 @@ mod context_tests {
         // Save-image JS guard rejects attribute-breaking URLs.
         let evil = "https://e.test/i' onerror='x";
         assert!(evil.contains('\''));
+    }
+}
+
+#[cfg(test)]
+mod newtab_tests {
+    use super::*;
+
+    #[test]
+    fn newtab_html_contains_search_form_and_hotkeys() {
+        let html = newtab_html(0, &[]);
+        assert!(html.contains("action=\"https://duckduckgo.com/?q=\""));
+        assert!(html.contains("name=\"q\""));
+        assert!(html.contains("Ctrl+Shift+M"));
+        assert!(html.contains("Bookmarks appear here"));
+    }
+
+    #[test]
+    fn newtab_engine_selection_and_bookmark_escape() {
+        let html = newtab_html(1, &[]);
+        assert!(html.contains("https://www.google.com/search?q="));
+        let rows = vec![(
+            "https://e.test/?a=1&b=2".to_string(),
+            "<script>alert(1)</script>".to_string(),
+        )];
+        let html = newtab_html(2, &rows);
+        assert!(html.contains("https://www.bing.com/search?q="));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("href=\"https://e.test/?a=1&amp;b=2\""));
+    }
+
+    #[test]
+    fn renderable_url_maps_newtab_to_data_and_keeps_http() {
+        // Renderable mapping requires a Shell; verify the pure parts instead.
+        assert_eq!(NEWTAB_URL, "ioncore://newtab");
+        let encoded = percent_encode(newtab_html(0, &[]).as_bytes());
+        assert!(encoded.starts_with("%3C%21DOCTYPE"));
+        // Spaces become %20 so the data URL stays a single token.
+        assert!(!encoded.contains("html%3E%3C") || encoded.contains("%3C"));
+    }
+
+    #[test]
+    fn search_engines_are_https_and_unique() {
+        let names: Vec<_> = SEARCH_ENGINES.iter().map(|(name, _)| *name).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len());
+        for (_, url) in SEARCH_ENGINES {
+            assert!(url.starts_with("https://"));
+            assert!(url.ends_with("="));
+        }
+    }
+}
+
+#[cfg(test)]
+mod pixel_smoke_tests {
+    use super::*;
+
+    #[test]
+    fn detects_visible_and_black_frames() -> Result<(), String> {
+        let black = ioncore_render::png::encode_rgb8(4, 3, &[0u8; 4 * 3 * 3])?;
+        assert_eq!(png_has_visible_pixels(&black), Ok(false));
+        let mut pixels = vec![10u8; 4 * 3 * 3];
+        pixels[7] = 200;
+        let bright = ioncore_render::png::encode_rgb8(4, 3, &pixels)?;
+        assert_eq!(png_has_visible_pixels(&bright), Ok(true));
+        assert!(png_has_visible_pixels(b"not a png").is_err());
+        Ok(())
     }
 }

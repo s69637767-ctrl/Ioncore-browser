@@ -46,8 +46,8 @@ impl Tab {
     }
 
     pub fn display_url(&self) -> &str {
-        if self.url.is_empty() {
-            "about:blank"
+        if self.url.is_empty() || self.url == "ioncore://newtab" {
+            ""
         } else {
             &self.url
         }
@@ -276,5 +276,20 @@ mod tests {
         assert!(tabs.select(c));
         tabs.move_to(c, 0);
         assert_eq!(tabs.active_id(), Some(c));
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::Tabs;
+
+    #[test]
+    fn display_url_hides_newtab() {
+        let mut tabs = Tabs::new();
+        let id = tabs.open("ioncore://newtab");
+        let Some(tab) = tabs.get(id) else {
+            return; // clippy forbids panic!/expect in test code
+        };
+        assert_eq!(tab.display_url(), "");
     }
 }

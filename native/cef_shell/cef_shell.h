@@ -25,8 +25,8 @@ typedef struct ioncore_cef_callbacks {
   // |info| points to a cef_accelerated_paint_info_t valid for this call only.
   // |type| is cef_paint_element_type_t (0 = PET_VIEW, 1 = PET_POPUP).
   void (*on_accelerated_paint)(uint64_t tag, int type, const void* info);
-  // Fail-closed signal: CEF fell back to software paint.
-  void (*on_software_paint)(uint64_t tag);
+  // Software BGRA frame from OnPaint (CPU paint fallback).
+  void (*on_cpu_paint)(uint64_t tag, const void* buffer, int width, int height);
   // A popup/new-tab target URL was intercepted from OnBeforePopup.
   void (*on_popup)(uint64_t tag, const char* url);
   // Download progress update. |state| is 0 active, 1 complete, 2 failed/canceled.
@@ -162,6 +162,10 @@ void ioncore_cef_set_audio_muted(uint64_t tag, int mute);
 void ioncore_cef_print_pdf(uint64_t tag, const char* path);
 // Deletes all cookies for the site of |url| (IO thread) and flushes.
 void ioncore_cef_clear_site(uint64_t tag, const char* url);
+// Forces the software OnPaint path for browsers created afterwards.
+void ioncore_cef_set_cpu_paint(int disabled);
+// Requests a full repaint of the page view.
+void ioncore_cef_invalidate(uint64_t tag);
 // Extracts the main-frame text and reports it via on_page_text.
 void ioncore_cef_request_text(uint64_t tag);
 

@@ -44,6 +44,32 @@ enum PasteTarget {
     AiPrompt,
 }
 
+/// Which text field a mouse drag-selection operates on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextDragTarget {
+    Address,
+    Find,
+    AiPrompt,
+    PageAi,
+    Settings,
+}
+
+impl TextDragTarget {
+    /// Inner text origin x-offset and font size used to map clicks to carets.
+    fn metrics(self, width: f32, height: f32) -> (f32, f32) {
+        match self {
+            Self::Address => (ui::address_rect(width).x + 10.0, 14.0),
+            Self::Find => (ui::find_input_rect(width).x + 8.0, 13.0),
+            Self::AiPrompt => (ui::ai_input_rect(width, height).x + 8.0, 13.0),
+            Self::PageAi => {
+                let panel = ui::page_ai_rect(width, height);
+                (ui::page_ai_input_rect(panel).x + 8.0, 13.0)
+            }
+            Self::Settings => (ui::settings_input_rect(width, height).x + 8.0, 12.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AiRequest {
     seq: u64,
@@ -101,58 +127,209 @@ pub const SEARCH_ENGINES: [(&str, &str); 3] = [
     ("Bing", "https://www.bing.com/search?q="),
 ];
 
-/// Builds the new-tab page as a self-contained HTML document.
-pub fn newtab_html(engine_index: usize, bookmarks: &[(String, String)]) -> String {
+/// Builds the new-tab page as a self-contained HTML document: a lifted logo,
+/// a central search field with history + engine suggestions, a bookmark grid
+/// and keyboard hints lower on the page.
+pub fn newtab_html(
+    engine_index: usize,
+    bookmarks: &[(String, String)],
+    recent: &[String],
+) -> String {
     let (engine_name, engine_url) = SEARCH_ENGINES
         .get(engine_index)
         .copied()
         .unwrap_or(SEARCH_ENGINES[0]);
-    let mut links = String::new();
-    for (url, label) in bookmarks.iter().take(6) {
+    let engine_slug = ["duckduckgo", "google", "bing"]
+        .get(engine_index)
+        .copied()
+        .unwrap_or("duckduckgo");
+    let mut tiles = String::new();
+    for (url, label) in bookmarks.iter().take(8) {
         let label = label
             .chars()
-            .take(24)
+            .take(28)
             .collect::<String>()
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
+        let host = url_host(url).unwrap_or_else(|| url.clone());
         let url = url.replace('&', "&amp;").replace('"', "&quot;");
-        links.push_str(&format!("<a class=\"q\" href=\"{url}\">{label}</a>"));
+        tiles.push_str(&format!(
+            "<a class=\"q\" href=\"{url}\"><span>{label}</span><i>{host}</i></a>"
+        ));
     }
-    if links.is_empty() {
-        links.push_str("<span class=\"hint\">Bookmarks appear here (Ctrl+Shift+O)</span>");
+    if tiles.is_empty() {
+        tiles.push_str("<span class=\"hint\">Bookmarks appear here (Ctrl+Shift+O)</span>");
     }
-    format!(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8">
+    let recent_json = json_string_array(recent);
+    NEWTAB_TEMPLATE
+        .replace("__ENGINE_NAME__", engine_name)
+        .replace("__ENGINE_URL__", engine_url)
+        .replace("__ENGINE_SLUG__", engine_slug)
+        .replace(
+            "__PLACEHOLDER__",
+            &format!("Search {engine_name} or enter address"),
+        )
+        .replace("__RECENT__", &recent_json)
+        .replace("__TILES__", &tiles)
+}
+
+const NEWTAB_TEMPLATE: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8">
 <title>New tab</title><style>
-body{{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;
+body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;
 justify-content:center;background:#141821;color:#d7dce4;
-font:15px/1.5 system-ui,sans-serif}}
-h1{{font-size:22px;font-weight:500;margin:0 0 22px}}
-form{{display:flex;width:min(560px,86vw)}}
-input{{flex:1;padding:11px 16px;border-radius:10px;border:1px solid #2c3442;
-background:#1b212c;color:#d7dce4;font-size:15px;outline:none}}
-input:focus{{border-color:#4c8dff}}
-a.q{{margin:6px;padding:7px 13px;border-radius:8px;background:#1b212c;
-color:#9fb6d9;text-decoration:none;font-size:13px;border:1px solid #2c3442}}
-a.q:hover{{border-color:#4c8dff}}
-.links{{display:flex;flex-wrap:wrap;justify-content:center;max-width:640px;margin-top:26px}}
-.keys{{margin-top:34px;color:#5d6a7d;font-size:12px;text-align:center;line-height:1.9}}
-.hint{{color:#5d6a7d;font-size:13px}}
-b{{color:#8fa3bd;font-weight:500}}
+font:15px/1.5 system-ui,sans-serif;padding-bottom:8vh}
+h1{font-size:30px;font-weight:600;margin:0 0 14px;letter-spacing:.5px;color:#e8edf5}
+.wrap{position:relative;width:min(560px,86vw)}
+input{width:100%;box-sizing:border-box;padding:12px 18px;border-radius:12px;
+border:1px solid #2c3442;background:#1b212c;color:#d7dce4;font-size:15px;outline:none}
+input:focus{border-color:#4c8dff;background:#1e2531;
+box-shadow:0 0 0 3px rgba(76,141,255,.18)}
+#sug{position:absolute;top:calc(100% + 6px);left:0;right:0;background:#1b212c;
+border:1px solid #2c3442;border-radius:10px;overflow:hidden;display:none;z-index:5;
+box-shadow:0 8px 24px rgba(0,0,0,.35)}
+#sug .s{padding:8px 16px;font-size:14px;color:#c3cbd8;cursor:pointer}
+#sug .s.on,#sug .s:hover{background:#24303f;color:#e8edf5}
+.links{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;
+max-width:640px;width:min(640px,86vw);margin-top:28px}
+a.q{display:flex;flex-direction:column;gap:2px;padding:9px 12px;border-radius:10px;
+background:#1b212c;color:#9fb6d9;text-decoration:none;font-size:13px;
+border:1px solid #2c3442;overflow:hidden}
+a.q:hover{border-color:#4c8dff}
+a.q i{font-style:normal;color:#5d6a7d;font-size:11px;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap}
+.keys{margin-top:44px;color:#5d6a7d;font-size:12px;text-align:center;line-height:1.9}
+.hint{color:#5d6a7d;font-size:13px}
+b{color:#8fa3bd;font-weight:500}
 </style></head><body>
 <h1>ioncore</h1>
-<form action="{engine_url}" method="get">
-<input name="q" placeholder="Search {engine_name} or enter address" autofocus>
-</form>
-<div class="links">{links}</div>
+<div class="wrap">
+<input id="q" placeholder="__PLACEHOLDER__" autofocus autocomplete="off" spellcheck="false">
+<div id="sug"></div>
+</div>
+<div class="links">__TILES__</div>
 <div class="keys">
 <b>Ctrl+L</b> address &nbsp; <b>Ctrl+T</b> new tab &nbsp; <b>Ctrl+W</b> close
 <br><b>Ctrl+P</b> PDF &nbsp; <b>Ctrl+Shift+S</b> screenshot &nbsp;
 <b>Alt+A</b> page AI &nbsp; <b>Ctrl+Shift+M</b> diagnostics
 <br><b>F11</b> fullscreen &nbsp; <b>Ctrl+H</b> history &nbsp; <b>Ctrl+J</b> downloads
-</div></body></html>"#
-    )
+</div><script>
+var ENGINE = "__ENGINE_SLUG__";
+var ENGINE_URL = "__ENGINE_URL__";
+var RECENT = __RECENT__;
+var input = document.getElementById('q');
+var box = document.getElementById('sug');
+var items = [], active = -1, seq = 0;
+function hide(){ box.style.display = 'none'; items = []; active = -1; }
+function render(){
+  box.textContent = '';
+  for (var i = 0; i < items.length; i++){
+    (function(i){
+      var div = document.createElement('div');
+      div.className = 's' + (i === active ? ' on' : '');
+      div.textContent = items[i];
+      div.onmousedown = function(e){
+        e.preventDefault();
+        input.value = items[i];
+        hide();
+        input.focus();
+      };
+      box.appendChild(div);
+    })(i);
+  }
+  box.style.display = items.length ? 'block' : 'none';
+}
+function recent(){
+  var v = input.value.trim().toLowerCase();
+  var out = [];
+  for (var i = 0; i < RECENT.length && out.length < 6; i++){
+    if (!v || RECENT[i].toLowerCase().indexOf(v) >= 0) out.push(RECENT[i]);
+  }
+  return out;
+}
+function merged(list){
+  var out = recent();
+  for (var i = 0; i < list.length && out.length < 8; i++){
+    if (out.indexOf(list[i]) < 0) out.push(list[i]);
+  }
+  return out;
+}
+function suggest(v){
+  var mine = ++seq;
+  fetch('ioncore://suggest?engine=' + ENGINE + '&q=' + encodeURIComponent(v))
+    .then(function(r){ return r.ok ? r.json() : null; })
+    .then(function(data){
+      if (mine !== seq || !data || !data[1]) return;
+      items = merged(data[1].slice(0, 6));
+      active = -1;
+      render();
+    })
+    .catch(function(){});
+}
+input.addEventListener('input', function(){
+  items = recent();
+  active = -1;
+  render();
+  var v = input.value.trim();
+  if (v) suggest(v);
+});
+input.addEventListener('focus', function(){
+  items = recent();
+  active = -1;
+  render();
+});
+input.addEventListener('blur', function(){ setTimeout(hide, 160); });
+input.addEventListener('keydown', function(e){
+  if (e.key === 'ArrowDown' && items.length){
+    active = (active + 1) % items.length;
+    render();
+    e.preventDefault();
+  } else if (e.key === 'ArrowUp' && items.length){
+    active = (active - 1 + items.length) % items.length;
+    render();
+    e.preventDefault();
+  } else if (e.key === 'Enter'){
+    if (active >= 0 && items[active] !== undefined) input.value = items[active];
+    go();
+    e.preventDefault();
+  } else if (e.key === 'Escape'){
+    hide();
+  }
+});
+function go(){
+  var v = input.value.trim();
+  if (!v) return;
+  hide();
+  if (/^https?:\/\//i.test(v)) location.href = v;
+  else location.href = ENGINE_URL + encodeURIComponent(v);
+}
+</script></body></html>"#;
+
+/// Serializes strings as a JSON array literal.
+fn json_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in item.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                control if (control as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", control as u32));
+                }
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
 }
 
 /// Percent-encodes bytes outside the RFC 3986 unreserved set.
@@ -229,6 +406,97 @@ fn percent_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Decodes percent escapes and treats `+` as a space (URL query decoding).
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
+                    .ok()
+                    .and_then(|text| u8::from_str_radix(text, 16).ok());
+                match hex {
+                    Some(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    None => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extracts the search query from a search-engine URL, if any.
+fn search_query_of(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.');
+    let is_search = host.ends_with("duckduckgo.com")
+        || host.ends_with("google.com")
+        || host.ends_with("bing.com");
+    if !is_search {
+        return None;
+    }
+    let value = parsed.query()?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        matches!(key, "q" | "query").then(|| value.to_owned())
+    })?;
+    let query = percent_decode(&value).trim().to_owned();
+    if query.is_empty() || query.len() > 120 {
+        None
+    } else {
+        Some(query)
+    }
+}
+
+/// Reads one named `{"name":"...","value":N}` entry from a DevTools
+/// Performance.getMetrics result.
+fn metric_value(json: &str, name: &str) -> Option<f64> {
+    let needle = format!("\"name\":\"{name}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = &json[start..];
+    let marker = "\"value\":";
+    let value_at = rest.find(marker)? + marker.len();
+    let rest = &rest[value_at..];
+    let end = rest
+        .find(|ch: char| !matches!(ch, '0'..='9' | '.' | '-' | 'e' | 'E' | '+'))
+        .unwrap_or(rest.len());
+    rest[..end].parse::<f64>().ok()
+}
+
+/// Builds the honest per-tab tooltip: JS heap and DOM counters from the
+/// DevTools performance metrics. CEF exposes no per-tab CPU, and the note says
+/// so instead of inventing numbers.
+fn format_tab_metrics(json: &str, tag: u64, tabs: &Tabs) -> Option<String> {
+    let title = tabs.get(tag).map(|tab| tab.display_title().to_owned())?;
+    let heap_used = metric_value(json, "JSHeapUsedSize")?;
+    let heap_total = metric_value(json, "JSHeapTotalSize").unwrap_or(heap_used);
+    let nodes = metric_value(json, "Nodes").unwrap_or(0.0);
+    let documents = metric_value(json, "Documents").unwrap_or(0.0);
+    let mb = |bytes: f64| bytes / (1024.0 * 1024.0);
+    Some(format!(
+        "{title}\nJS heap: {:.1} / {:.1} MB\nDOM nodes: {:.0} · documents: {:.0}\nPer-tab CPU is not exposed by CEF",
+        mb(heap_used),
+        mb(heap_total),
+        nodes,
+        documents
+    ))
 }
 
 /// Chromium zoom levels are logarithmic; the UI shows plain percent.
@@ -591,6 +859,19 @@ pub struct Shell {
     search_engine: usize,
     ai_status: [Option<String>; 3],
     settings_edit: Option<(u8, Editor)>,
+    tab_selection: Vec<u64>,
+    tab_groups: HashMap<u64, u64>,
+    next_group: u64,
+    tab_hover: Option<(u64, Instant)>,
+    tab_tooltip: Option<String>,
+    metrics_cache: HashMap<u64, String>,
+    metrics_pending: HashSet<u64>,
+    metrics_seq: u64,
+    left_down: bool,
+    text_drag: Option<TextDragTarget>,
+    last_click: Option<(Instant, f32, f32)>,
+    newtab_list_seq: u64,
+    newtab_pending: u8,
 }
 
 impl Shell {
@@ -698,6 +979,19 @@ impl Shell {
             search_engine: 0,
             ai_status: [None, None, None],
             settings_edit: None,
+            tab_selection: Vec::new(),
+            tab_groups: HashMap::new(),
+            next_group: 0,
+            tab_hover: None,
+            tab_tooltip: None,
+            metrics_cache: HashMap::new(),
+            metrics_pending: HashSet::new(),
+            metrics_seq: 0,
+            left_down: false,
+            text_drag: None,
+            last_click: None,
+            newtab_list_seq: 0,
+            newtab_pending: 0,
         })
     }
 
@@ -752,12 +1046,22 @@ impl Shell {
             let editing = self
                 .editor
                 .as_ref()
-                .map(|editor| (editor.text.as_str(), editor.cursor));
+                .map(|editor| (editor.text.as_str(), editor.cursor, editor.selection()));
             let ai_editing = self
                 .ai_editor
                 .as_ref()
-                .map(|editor| (editor.text.as_str(), editor.cursor));
+                .map(|editor| (editor.text.as_str(), editor.cursor, editor.selection()));
             let host = self.tabs.active().and_then(|tab| url_host(&tab.url));
+            let tab_groups: Vec<(u64, u64, usize)> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tab)| {
+                    self.tab_groups
+                        .get(&tab.id)
+                        .map(|group| (tab.id, *group, index))
+                })
+                .collect();
             let state = UiState {
                 tabs: &self.tabs,
                 editing,
@@ -792,10 +1096,15 @@ impl Shell {
                         },
                     )
                 }),
-                find: self
-                    .find
-                    .as_ref()
-                    .map(|find| (find.editor.text.as_str(), find.count, find.active)),
+                find: self.find.as_ref().map(|find| {
+                    (
+                        find.editor.text.as_str(),
+                        find.editor.cursor,
+                        find.editor.selection(),
+                        find.count,
+                        find.active,
+                    )
+                }),
                 zoom_percent: (self.zoom_level.abs() > f64::EPSILON)
                     .then(|| zoom_percent(self.zoom_level)),
                 history: &self.history_rows,
@@ -828,16 +1137,26 @@ impl Shell {
                         },
                         editor.text.as_str(),
                         editor.cursor,
+                        editor.selection(),
                     )
                 }),
                 page_ai: self.page_ai.as_ref().map(|panel| ui::PageAiView {
                     mode: panel.mode,
-                    editing: Some((panel.question.text.as_str(), panel.question.cursor)),
+                    editing: Some((
+                        panel.question.text.as_str(),
+                        panel.question.cursor,
+                        panel.question.selection(),
+                    )),
                     pending: panel.pending_seq.is_some(),
                     answer: panel.answer.as_str(),
                     has_text: panel.page_text.is_some(),
                     private: self.storage.is_private(),
                 }),
+                hover_tab: self.tab_hover.map(|(tag, _)| tag),
+                tab_selection: &self.tab_selection,
+                tab_groups: &tab_groups,
+                tab_tooltip: self.tab_tooltip.as_deref(),
+                cursor: self.cursor,
             };
             let scene = Arc::new(ui::build(self.width, self.height, &self.atlas, &state));
             if sender.try_send(Command::Ui(Some(scene))).is_ok() {
@@ -898,6 +1217,7 @@ impl Shell {
         cef::set_epoch(epoch);
         if epoch > 0 && !self.started {
             self.started = true;
+            self.request_newtab_lists();
             if let Some(tag) = self.tabs.active_id() {
                 self.show_tab(tag)?;
             }
@@ -1142,7 +1462,12 @@ impl Shell {
         self.ui_dirty = true;
     }
 
-    fn page_ai_key(&mut self, event: &KeyEvent, named: Option<NamedKey>) -> Result<(), String> {
+    fn page_ai_key(
+        &mut self,
+        event: &KeyEvent,
+        named: Option<NamedKey>,
+        shift: bool,
+    ) -> Result<(), String> {
         if event.state != ElementState::Pressed {
             return Ok(());
         }
@@ -1157,11 +1482,11 @@ impl Shell {
                     edited = true;
                 }
                 Some(NamedKey::ArrowLeft) => {
-                    panel.question.left();
+                    panel.question.left(shift);
                     edited = true;
                 }
                 Some(NamedKey::ArrowRight) => {
-                    panel.question.right();
+                    panel.question.right(shift);
                     edited = true;
                 }
                 _ => {}
@@ -1213,7 +1538,7 @@ impl Shell {
         self.search_engine = (self.search_engine + 1) % SEARCH_ENGINES.len();
         let (name, _) = SEARCH_ENGINES[self.search_engine];
         self.set_status(format!("Search engine: {name}"));
-        self.ui_dirty = true;
+        self.refresh_newtabs();
     }
 
     fn begin_ai_setting_edit(&mut self, field: u8) {
@@ -1237,7 +1562,12 @@ impl Shell {
         self.ui_dirty = true;
     }
 
-    fn settings_key(&mut self, event: &KeyEvent, named: Option<NamedKey>) -> Result<(), String> {
+    fn settings_key(
+        &mut self,
+        event: &KeyEvent,
+        named: Option<NamedKey>,
+        shift: bool,
+    ) -> Result<(), String> {
         if event.state != ElementState::Pressed {
             return Ok(());
         }
@@ -1272,11 +1602,11 @@ impl Shell {
                     edited = true;
                 }
                 Some(NamedKey::ArrowLeft) => {
-                    editor.left();
+                    editor.left(shift);
                     edited = true;
                 }
                 Some(NamedKey::ArrowRight) => {
-                    editor.right();
+                    editor.right(shift);
                     edited = true;
                 }
                 _ => {}
@@ -1627,6 +1957,26 @@ impl Shell {
                 }
                 edited = true;
             }
+            Some(NamedKey::ArrowLeft) => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor.left(shift);
+                }
+            }
+            Some(NamedKey::ArrowRight) => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor.right(shift);
+                }
+            }
+            Some(NamedKey::Home) => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor.home(shift);
+                }
+            }
+            Some(NamedKey::End) => {
+                if let Some(find) = self.find.as_mut() {
+                    find.editor.end(shift);
+                }
+            }
             _ => {
                 if let Some(text) = event.text.as_ref()
                     && let Some(find) = self.find.as_mut()
@@ -1838,6 +2188,256 @@ impl Shell {
 
     fn cancel_editor(&mut self) {
         self.clear_editor();
+    }
+
+    // ---- Tab multi-selection and groups ---------------------------------
+
+    fn toggle_tab_selection(&mut self, tag: u64) {
+        if let Some(index) = self.tab_selection.iter().position(|id| *id == tag) {
+            self.tab_selection.remove(index);
+        } else {
+            self.tab_selection.push(tag);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn clear_tab_selection(&mut self) {
+        if !self.tab_selection.is_empty() {
+            self.tab_selection.clear();
+            self.ui_dirty = true;
+        }
+    }
+
+    fn group_selected_tabs(&mut self) {
+        let count = self.tab_selection.len();
+        if count < 2 {
+            self.set_status("Select at least two tabs to group");
+            return;
+        }
+        self.next_group = self.next_group.wrapping_add(1);
+        let group = self.next_group;
+        for tag in self.tab_selection.clone() {
+            self.tab_groups.insert(tag, group);
+        }
+        self.tab_selection.clear();
+        self.set_status(format!("Grouped {count} tabs"));
+        self.ui_dirty = true;
+    }
+
+    fn ungroup_selected_tabs(&mut self) {
+        let mut changed = false;
+        for tag in &self.tab_selection {
+            changed |= self.tab_groups.remove(tag).is_some();
+        }
+        self.tab_selection.clear();
+        if changed {
+            self.set_status("Tabs ungrouped");
+        }
+        self.ui_dirty = true;
+    }
+
+    fn close_group(&mut self, group: u64) {
+        let tags: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| self.tab_groups.get(&tab.id) == Some(&group))
+            .map(|tab| tab.id)
+            .collect();
+        self.tab_groups.retain(|_, value| *value != group);
+        for tag in tags {
+            let _ = self.close_tab(tag);
+        }
+        self.ui_dirty = true;
+    }
+
+    // ---- Tab hover tooltip with honest per-tab metrics ------------------
+
+    fn update_tab_hover(&mut self, hover: Option<u64>) {
+        match (hover, self.tab_hover) {
+            (Some(tag), Some((current, at))) if current == tag => {
+                if self.tab_tooltip.is_none() && at.elapsed() >= Duration::from_secs(5) {
+                    let title = self
+                        .tabs
+                        .get(tag)
+                        .map(|tab| tab.display_title().to_owned())
+                        .unwrap_or_else(|| "Tab".to_owned());
+                    self.tab_tooltip = Some(
+                        self.metrics_cache
+                            .get(&tag)
+                            .cloned()
+                            .unwrap_or_else(|| format!("{title}\nMeasuring...")),
+                    );
+                    if self.created.contains(&tag)
+                        && !self.closing.contains(&tag)
+                        && self.metrics_pending.insert(tag)
+                    {
+                        self.metrics_seq = self.metrics_seq.wrapping_add(1);
+                        if !cef::tab_metrics(tag, self.metrics_seq) {
+                            self.metrics_pending.remove(&tag);
+                        }
+                    }
+                    self.ui_dirty = true;
+                }
+            }
+            (Some(tag), _) => {
+                self.tab_hover = Some((tag, Instant::now()));
+                self.metrics_pending.remove(&tag);
+                if self.tab_tooltip.take().is_some() {
+                    self.ui_dirty = true;
+                }
+            }
+            (None, _) => {
+                if self.tab_hover.take().is_some() || self.tab_tooltip.take().is_some() {
+                    self.metrics_pending.clear();
+                    self.ui_dirty = true;
+                }
+            }
+        }
+    }
+
+    // ---- Mouse text selection in shell text fields ----------------------
+
+    fn editor_for_target(&mut self, target: TextDragTarget) -> Option<&mut Editor> {
+        match target {
+            TextDragTarget::Address => self.editor.as_mut(),
+            TextDragTarget::Find => self.find.as_mut().map(|find| &mut find.editor),
+            TextDragTarget::AiPrompt => self.ai_editor.as_mut(),
+            TextDragTarget::PageAi => self.page_ai.as_mut().map(|panel| &mut panel.question),
+            TextDragTarget::Settings => self.settings_edit.as_mut().map(|(_, editor)| editor),
+        }
+    }
+
+    fn drag_text_to(&mut self, target: TextDragTarget, x: f32) {
+        let (origin, size) = target.metrics(self.width, self.height);
+        let text = match self.editor_for_target(target) {
+            Some(editor) => editor.text.clone(),
+            None => return,
+        };
+        let index = ui::editor_index_at(&text, &self.atlas, size, x - origin);
+        if let Some(editor) = self.editor_for_target(target) {
+            editor.drag_to(index);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// Places the caret at a mouse click (double click selects the word) and
+    /// starts drag tracking. Returns true when the click hit a text field.
+    fn begin_text_selection(&mut self, hit: Hit, x: f32, y: f32) -> bool {
+        let target = match hit {
+            Hit::Address => {
+                if self.find.is_some() {
+                    self.close_find();
+                }
+                if self.editor.is_none() {
+                    self.focus_address();
+                }
+                Some(TextDragTarget::Address)
+            }
+            Hit::AiPrompt => {
+                if self.ai_editor.is_none() {
+                    self.focus_ai_prompt();
+                }
+                Some(TextDragTarget::AiPrompt)
+            }
+            Hit::PageAiPrompt => Some(TextDragTarget::PageAi),
+            _ if self.find.is_some() && ui::find_input_rect(self.width).contains(x, y) => {
+                self.editor = None;
+                Some(TextDragTarget::Find)
+            }
+            _ if self.settings_edit.is_some()
+                && ui::settings_input_rect(self.width, self.height).contains(x, y) =>
+            {
+                Some(TextDragTarget::Settings)
+            }
+            _ => None,
+        };
+        let Some(target) = target else {
+            self.last_click = None;
+            return false;
+        };
+        if self.editor_for_target(target).is_none() {
+            self.last_click = None;
+            return true;
+        }
+        let double = self.last_click.is_some_and(|(at, last_x, last_y)| {
+            at.elapsed() <= Duration::from_millis(450)
+                && (last_x - x).powi(2) + (last_y - y).powi(2) < 25.0
+        });
+        self.last_click = Some((Instant::now(), x, y));
+        let (origin, size) = target.metrics(self.width, self.height);
+        let text = match self.editor_for_target(target) {
+            Some(editor) => editor.text.clone(),
+            None => return true,
+        };
+        let index = ui::editor_index_at(&text, &self.atlas, size, x - origin);
+        if let Some(editor) = self.editor_for_target(target) {
+            if double {
+                editor.select_word_at(index);
+            } else {
+                editor.start_drag(index);
+            }
+        }
+        self.text_drag = Some(target);
+        self.ui_dirty = true;
+        true
+    }
+
+    // ---- New tab page content -------------------------------------------
+
+    fn recent_queries(&self) -> Vec<String> {
+        let mut queries: Vec<String> = Vec::new();
+        for row in &self.history_rows {
+            let Some(query) = search_query_of(&row.url) else {
+                continue;
+            };
+            if queries.contains(&query) {
+                continue;
+            }
+            queries.push(query);
+            if queries.len() == 8 {
+                break;
+            }
+        }
+        queries
+    }
+
+    /// Requests history and bookmarks so the new tab page can show recent
+    /// searches and a bookmark grid; the page is rebuilt once both land.
+    fn request_newtab_lists(&mut self) {
+        if self.newtab_pending != 0 || self.storage.is_private() {
+            return;
+        }
+        self.list_seq = self.list_seq.wrapping_add(1);
+        let seq = self.list_seq;
+        self.newtab_list_seq = seq;
+        self.newtab_pending = 0b11;
+        self.storage.list_history(seq, 200);
+        self.storage.list_bookmarks(seq, 200);
+    }
+
+    fn settle_newtab_list(&mut self, seq: u64, mask: u8) {
+        if seq == self.newtab_list_seq && self.newtab_pending & mask != 0 {
+            self.newtab_pending &= !mask;
+            if self.newtab_pending == 0 {
+                self.refresh_newtabs();
+            }
+        }
+    }
+
+    /// Reloads new tab pages so freshly loaded history or bookmarks appear.
+    fn refresh_newtabs(&mut self) {
+        let tags: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.url == NEWTAB_URL)
+            .map(|tab| tab.id)
+            .collect();
+        for tag in tags {
+            if self.created.contains(&tag) && !self.closing.contains(&tag) {
+                cef::navigate(tag, &self.renderable_url(NEWTAB_URL));
+            }
+        }
+        self.ui_dirty = true;
     }
 
     fn set_status(&mut self, status: impl Into<String>) {
@@ -2244,7 +2844,7 @@ impl Shell {
                 .iter()
                 .map(|row| (row.url.clone(), row.title.clone()))
                 .collect();
-            let html = newtab_html(self.search_engine, &bookmarks);
+            let html = newtab_html(self.search_engine, &bookmarks, &self.recent_queries());
             return format!(
                 "data:text/html;charset=utf-8,{}",
                 percent_encode(html.as_bytes())
@@ -2371,6 +2971,7 @@ impl Shell {
         named: Option<NamedKey>,
         ctrl: bool,
         alt: bool,
+        shift: bool,
     ) -> Result<(), String> {
         if event.state != ElementState::Pressed {
             return Ok(());
@@ -2406,19 +3007,19 @@ impl Shell {
                     edited = true;
                 }
                 Some(NamedKey::ArrowLeft) => {
-                    editor.left();
+                    editor.left(shift);
                     moved = true;
                 }
                 Some(NamedKey::ArrowRight) => {
-                    editor.right();
+                    editor.right(shift);
                     moved = true;
                 }
                 Some(NamedKey::Home) => {
-                    editor.home();
+                    editor.home(shift);
                     moved = true;
                 }
                 Some(NamedKey::End) => {
-                    editor.end();
+                    editor.end(shift);
                     moved = true;
                 }
                 _ => {
@@ -2477,6 +3078,7 @@ impl Shell {
         named: Option<NamedKey>,
         ctrl: bool,
         alt: bool,
+        shift: bool,
     ) -> Result<(), String> {
         if event.state != ElementState::Pressed {
             return Ok(());
@@ -2497,19 +3099,19 @@ impl Shell {
                     edited = true;
                 }
                 Some(NamedKey::ArrowLeft) => {
-                    editor.left();
+                    editor.left(shift);
                     moved = true;
                 }
                 Some(NamedKey::ArrowRight) => {
-                    editor.right();
+                    editor.right(shift);
                     moved = true;
                 }
                 Some(NamedKey::Home) => {
-                    editor.home();
+                    editor.home(shift);
                     moved = true;
                 }
                 Some(NamedKey::End) => {
-                    editor.end();
+                    editor.end(shift);
                     moved = true;
                 }
                 _ => {
@@ -2727,16 +3329,16 @@ impl Shell {
             return Ok(());
         }
         if self.editor.is_some() {
-            return self.editor_key(event, named, ctrl, alt);
+            return self.editor_key(event, named, ctrl, alt, shift);
         }
         if self.settings_edit.is_some() {
-            return self.settings_key(event, named);
+            return self.settings_key(event, named, shift);
         }
         if self.page_ai.is_some() {
-            return self.page_ai_key(event, named);
+            return self.page_ai_key(event, named, shift);
         }
         if self.ai_editor.is_some() {
-            return self.ai_editor_key(event, named, ctrl, alt);
+            return self.ai_editor_key(event, named, ctrl, alt, shift);
         }
         let tag = self.active_forward_tag();
         if pressed {
@@ -2803,21 +3405,44 @@ impl Shell {
             return hit;
         }
         if self.panel == Panel::Settings
-            && let Some(hit) = ui::settings_hit_test(self.width, x, y)
+            && let Some(hit) = ui::settings_hit_test(self.width, self.height, x, y)
         {
             return hit;
         }
         if self.panel != Panel::None
-            && let Some(hit) = ui::panel_hit_test(self.width, self.panel, x, y)
+            && let Some(hit) = ui::panel_hit_test(self.width, self.height, self.panel, x, y)
         {
             return hit;
         }
+        let mut group_chips: Vec<(u64, usize)> = Vec::new();
+        if self.tab_selection.is_empty() {
+            let mut seen: Vec<u64> = Vec::new();
+            for tab in self.tabs.iter() {
+                let Some(group) = self.tab_groups.get(&tab.id) else {
+                    continue;
+                };
+                if seen.contains(group) {
+                    continue;
+                }
+                seen.push(*group);
+                let count = self.tab_groups.values().filter(|g| **g == *group).count();
+                group_chips.push((*group, count));
+                if group_chips.len() == 2 {
+                    break;
+                }
+            }
+        }
+        let zone = ui::ChromeZone {
+            selection_count: self.tab_selection.len(),
+            group_chips: &group_chips,
+        };
         ui::hit_test(
             self.width,
             self.height,
             &self.tabs,
             self.hints.len().min(MAX_HINTS),
             self.fullscreen,
+            zone,
             x,
             y,
         )
@@ -2846,7 +3471,17 @@ impl Shell {
             }
             return;
         }
+        if self.left_down
+            && let Some(target) = self.text_drag
+        {
+            self.drag_text_to(target, x);
+        }
         let hit = self.hit_at(x, y);
+        let hover = match hit {
+            Hit::Tab(tag) => Some(tag),
+            _ => None,
+        };
+        self.update_tab_hover(hover);
         if hit == Hit::Page {
             if let Some(tag) = self.active_forward_tag() {
                 let (px, py) = self.page_point(x, y);
@@ -2877,12 +3512,25 @@ impl Shell {
         let hit = self.hit_at(x, y);
         if state == ElementState::Released && button == MouseButton::Left {
             self.tab_drag = None;
+            self.left_down = false;
+            self.text_drag = None;
         }
         if state == ElementState::Pressed {
+            if button == MouseButton::Right
+                && let Hit::Tab(tag) = hit
+            {
+                self.toggle_tab_selection(tag);
+                return Ok(());
+            }
             if button == MouseButton::Left {
+                self.left_down = true;
+                if self.begin_text_selection(hit, x, y) {
+                    return Ok(());
+                }
                 match hit {
                     Hit::Tab(tag) => {
                         self.tab_drag = Some(tag);
+                        self.clear_tab_selection();
                         return self.activate_tab(tag);
                     }
                     Hit::CloseTab(tag) => return self.close_tab(tag),
@@ -3061,6 +3709,22 @@ impl Shell {
                     }
                     Hit::DownloadOpen(index) => {
                         self.open_download(index);
+                        return Ok(());
+                    }
+                    Hit::GroupTabs => {
+                        self.group_selected_tabs();
+                        return Ok(());
+                    }
+                    Hit::UngroupTabs => {
+                        self.ungroup_selected_tabs();
+                        return Ok(());
+                    }
+                    Hit::ClearSelection => {
+                        self.clear_tab_selection();
+                        return Ok(());
+                    }
+                    Hit::GroupClose(group) => {
+                        self.close_group(group);
                         return Ok(());
                     }
                     Hit::Page | Hit::None => {
@@ -3370,6 +4034,7 @@ impl Shell {
                         self.history_rows = rows;
                         self.ui_dirty = true;
                     }
+                    self.settle_newtab_list(seq, 0b01);
                 }
                 StorageEvent::BookmarksListed { seq, result } => {
                     if seq == self.list_seq
@@ -3378,6 +4043,7 @@ impl Shell {
                         self.bookmark_rows = rows;
                         self.ui_dirty = true;
                     }
+                    self.settle_newtab_list(seq, 0b10);
                 }
                 StorageEvent::Zoom { seq, host, level } => {
                     let active_host = self.tabs.active().and_then(|tab| url_host(&tab.url));
@@ -3629,6 +4295,24 @@ impl Shell {
         self.ui_dirty = true;
     }
 
+    fn on_tab_metrics(&mut self, tag: u64, seq: u64, data: &str) {
+        if seq != self.metrics_seq {
+            return;
+        }
+        self.metrics_pending.remove(&tag);
+        let Some(metrics) = format_tab_metrics(data, tag, &self.tabs) else {
+            return;
+        };
+        let shown = self
+            .tab_hover
+            .is_some_and(|(hover, _)| hover == tag && self.tab_tooltip.is_some());
+        self.metrics_cache.insert(tag, metrics);
+        if shown {
+            self.tab_tooltip = self.metrics_cache.get(&tag).cloned();
+            self.ui_dirty = true;
+        }
+    }
+
     fn open_devtools(&mut self) {
         let Some(tag) = self.active_forward_tag() else {
             return;
@@ -3645,6 +4329,14 @@ impl Shell {
         self.creating.remove(&tag);
         self.closing.remove(&tag);
         self.forwarded_keys.clear();
+        self.tab_selection.retain(|id| *id != tag);
+        self.tab_groups.remove(&tag);
+        self.metrics_cache.remove(&tag);
+        self.metrics_pending.remove(&tag);
+        if self.tab_hover.is_some_and(|(hover, _)| hover == tag) {
+            self.tab_hover = None;
+            self.tab_tooltip = None;
+        }
         // Pending native answers for this tag were dropped by the shell.
         if self.tabs.active_id() == Some(tag) || self.tabs.get(tag).is_none() {
             self.permission = None;
@@ -3661,6 +4353,15 @@ impl Shell {
     }
 
     fn on_address(&mut self, tag: u64, url: String) {
+        // The new tab page is rendered from a data URL; keep the internal
+        // address so the address bar stays empty and history skips it.
+        if self
+            .tabs
+            .get(tag)
+            .is_some_and(|tab| tab.url == NEWTAB_URL && url.starts_with("data:"))
+        {
+            return;
+        }
         let mut changed = false;
         if let Some(tab) = self.tabs.get_mut(tag)
             && tab.url != url
@@ -3868,6 +4569,9 @@ impl Shell {
                     }
                 }
                 BridgeEvent::DevTools { tag, result } => self.on_devtools_result(tag, result),
+                BridgeEvent::TabMetrics { tag, seq, data } => {
+                    self.on_tab_metrics(tag, seq, &data);
+                }
                 BridgeEvent::RequestBlocked { tag } => {
                     if let Some(tab) = self.tabs.get_mut(tag) {
                         tab.blocked = tab.blocked.saturating_add(1);
@@ -4172,33 +4876,72 @@ mod newtab_tests {
 
     #[test]
     fn newtab_html_contains_search_form_and_hotkeys() {
-        let html = newtab_html(0, &[]);
-        assert!(html.contains("action=\"https://duckduckgo.com/?q=\""));
-        assert!(html.contains("name=\"q\""));
+        let html = newtab_html(0, &[], &["rust".to_owned(), "cef".to_owned()]);
+        assert!(html.contains("ioncore://suggest?engine=' + ENGINE"));
+        assert!(html.contains("Search DuckDuckGo or enter address"));
         assert!(html.contains("Ctrl+Shift+M"));
         assert!(html.contains("Bookmarks appear here"));
+        assert!(html.contains("var RECENT = [\"rust\",\"cef\"]"));
+        // Suggestions are opened from JS, not a GET form.
+        assert!(!html.contains("method=\"get\""));
     }
 
     #[test]
     fn newtab_engine_selection_and_bookmark_escape() {
-        let html = newtab_html(1, &[]);
+        let html = newtab_html(1, &[], &[]);
         assert!(html.contains("https://www.google.com/search?q="));
+        assert!(html.contains("Search Google or enter address"));
+        assert!(html.contains("var ENGINE = \"google\""));
         let rows = vec![(
             "https://e.test/?a=1&b=2".to_string(),
             "<script>alert(1)</script>".to_string(),
         )];
-        let html = newtab_html(2, &rows);
+        let html = newtab_html(2, &rows, &[]);
         assert!(html.contains("https://www.bing.com/search?q="));
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>alert"));
         assert!(html.contains("href=\"https://e.test/?a=1&amp;b=2\""));
+        assert!(html.contains("<i>e.test</i>"));
+    }
+
+    #[test]
+    fn search_queries_are_extracted_from_engine_urls() {
+        assert_eq!(
+            search_query_of("https://duckduckgo.com/?q=rust+cef"),
+            Some("rust cef".to_owned())
+        );
+        assert_eq!(
+            search_query_of("https://www.google.com/search?q=%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80"),
+            Some("пример".to_owned())
+        );
+        assert_eq!(search_query_of("https://example.com/?q=x"), None);
+        assert_eq!(search_query_of("https://duckduckgo.com/"), None);
+    }
+
+    #[test]
+    fn metric_values_are_parsed_from_devtools_json() {
+        let json = r#"{"result":{"metrics":[{"name":"Documents","value":2},{"name":"JSHeapUsedSize","value":123456.5},{"name":"Nodes","value":42}]}}"#;
+        assert_eq!(metric_value(json, "JSHeapUsedSize"), Some(123456.5));
+        assert_eq!(metric_value(json, "Documents"), Some(2.0));
+        assert_eq!(metric_value(json, "Nodes"), Some(42.0));
+        assert_eq!(metric_value(json, "Missing"), None);
+    }
+
+    #[test]
+    fn json_string_array_escapes_quotes_and_control_chars() {
+        let items = vec!["a\"b\\c".to_owned(), "line\nbreak".to_owned()];
+        assert_eq!(
+            json_string_array(&items),
+            "[\"a\\\"b\\\\c\",\"line\\nbreak\"]"
+        );
+        assert_eq!(json_string_array(&[]), "[]");
     }
 
     #[test]
     fn renderable_url_maps_newtab_to_data_and_keeps_http() {
         // Renderable mapping requires a Shell; verify the pure parts instead.
         assert_eq!(NEWTAB_URL, "ioncore://newtab");
-        let encoded = percent_encode(newtab_html(0, &[]).as_bytes());
+        let encoded = percent_encode(newtab_html(0, &[], &[]).as_bytes());
         assert!(encoded.starts_with("%3C%21DOCTYPE"));
         // Spaces become %20 so the data URL stays a single token.
         assert!(!encoded.contains("html%3E%3C") || encoded.contains("%3C"));

@@ -28,11 +28,11 @@ impl std::fmt::Debug for UiAssets {
 #[derive(Debug, Default)]
 pub struct UiScreen {
     pub page: [f32; 4],
-    pub solids: Vec<[f32; 6]>,
+    pub solids: Vec<[f32; 12]>,
     pub texts: Vec<[f32; 8]>,
 }
 
-pub const SOLID_FLOATS: usize = 6;
+pub const SOLID_FLOATS: usize = 12;
 pub const TEXT_FLOATS: usize = 8;
 
 /// CPU-visible vertex buffer grown on demand; the worker only ever submits it.
@@ -227,6 +227,16 @@ impl Compositor {
                                 format: wgpu::VertexFormat::Float32x4,
                                 offset: 8,
                                 shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 24,
+                                shader_location: 2,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: 40,
+                                shader_location: 3,
                             },
                         ],
                     }],

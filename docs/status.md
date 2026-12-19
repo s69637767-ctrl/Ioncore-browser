@@ -567,3 +567,55 @@ verified (CPU paint fallback)»; живой запуск подтверждён:
 CPU-путь копирует кадры через UI-поток (для слайдшоу достаточно), авто-проверка
 только одна на запуск (дальше пользователь может принудительно задать
 IONCORE_CPU_PAINT=1).
+
+## Этап 12 — рефакторинг UI, подсказки newtab, выделение текста, группы вкладок
+
+Этап 12 завершён. Newtab-страница переработана: логотип `Ioncore` крупнее
+(30px) и поднят над поиском, центральное поле поиска, сетка закладок
+(до 8 плиток) и блок горячих клавиш ниже. Адресная строка на новой вкладке
+остаётся пустой: `on_address` игнорирует служебный `data:`-URL, пока вкладка
+имеет внутренний адрес `ioncore://newtab`.
+
+Подсказки поиска: добавлена CEF-схема `ioncore`,
+зарегистрированная в `ShellApp::OnRegisterCustomSchemes` как
+`STANDARD | SECURE | CORS_ENABLED | FETCH_ENABLED` во всех процессах (исправлен
+`ioncore_cef_execute_process`: раньше подпроцессы получали null CefApp и схема
+не регистрировалась в renderer). `ioncore://suggest?engine=…&q=…` обслуживается
+асинхронным `SuggestResourceHandler` (`CefURLRequest` создаётся на UI-потоке,
+ответ отдаётся через `CefCallback::Continue` и `Read` с `ACAO: *`) и
+проксирует автодополнение DuckDuckGo/Google/Bing. В newtab подсказки
+объединяют recent-запросы из истории (извлечение `q` из URL поисковиков) с
+ответом движка; при смене поисковика плейсхолдер обновляется, а открытые
+newtab-вкладки перерисовываются. Верхняя адресная строка не менялась.
+
+Выделение текста мышью во всех полях ввода (адрес, Find, AI prompt,
+настройки, Page AI): `Editor` хранит `anchor` и поддерживает drag, клик по
+позиции курсора, double-click по слову, стрелки/Home/End с Shift,
+копирование/вырезание/вставку. Фокус полей подсвечивается затемнением и
+рамкой. Все панели (настройки, Find, AI, диагностика, баннеры) центрированы,
+а SDF-скругления сделаны в композиторе: solid-вершины расширены до 12 float
+(позиция, цвет, rect=center+half, radius, pad), `fs_solid` рисует round-box
+со smoothstep-AA.
+
+Тултип вкладки: после 5 с наведения показываются заголовок/URL и метрики из
+DevTools `Performance.getMetrics` (JS heap, DOM nodes) через новую FFI
+`ioncore_cef_tab_metrics(tag, seq)` и колбэк `on_tab_metrics` в конце
+`ioncore_cef_callbacks`/`Callbacks`; per-tab CPU CEF не предоставляет —
+тултип честно пишет «Per-tab CPU is not exposed by CEF». Мультивыбор вкладок:
+ПКМ переключает выделение, Ctrl+клик/групповые операции, создание и
+расформирование групп, закрытие группы одной кнопкой. Drag-анимации вкладок
+не добавлялись.
+
+Проверки: `cargo fmt --all --check`; `cargo clippy --workspace -- -D warnings`;
+`cargo clippy -p ioncore --features cef-shell -- -D warnings`; `cargo test
+--workspace` и `--features cef-shell` (57 тестов ioncore) проходят; smoke из
+release-бандла — «visible pixels verified (CPU paint fallback)»; живой запуск:
+newtab с пустой адресной строкой, дропдаун подсказок DuckDuckGo/Google/Bing
+через `ioncore://suggest` подтверждён через DevTools evaluation.
+
+Ограничения этапа 12: per-tab CPU/память процесса CEF наружу не отдаются
+(доступны только JS-метрики через DevTools); подсказки требуют сетевой доступ
+к автодополнению поисковика (при ошибке — fallback на recent); newtab
+по-прежнему рендерится как `data:`-URL; изменение `MODEL_BASE_URL` в
+`embed.rs` было посторонним и откачено (резервная копия в
+`/tmp/opencode/embed.rs.suspicious-backup`).

@@ -77,6 +77,9 @@ typedef struct ioncore_cef_callbacks {
   void (*on_page_text)(uint64_t tag, const char* text);
   // Status message (hover target URL); empty string clears it.
   void (*on_status)(uint64_t tag, const char* text);
+  // DevTools Performance.getMetrics answer for a tab (raw JSON; may be
+  // empty on failure). |seq| echoes the request sequence number.
+  void (*on_tab_metrics)(uint64_t tag, uint64_t seq, const char* data);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that
@@ -148,6 +151,11 @@ int ioncore_cef_permission_respond(uint64_t tag, uint64_t prompt_id, int accept)
 // the lookup was started (result arrives through on_devtools_result) and 0 when
 // remote debugging is unavailable or the tag is unknown.
 int ioncore_cef_devtools_open(uint64_t tag);
+
+// Requests DevTools Performance metrics for |tag|. The raw JSON answer is
+// delivered through on_tab_metrics with the same |seq|. Returns 1 when the
+// request was sent and 0 when the tag is unknown.
+int ioncore_cef_tab_metrics(uint64_t tag, uint64_t seq);
 
 // Runs find-in-page; an empty |text| stops finding and clears the selection.
 void ioncore_cef_find(uint64_t tag, const char* text, int forward,

@@ -31,6 +31,7 @@ type OnPermissionRequest = extern "C" fn(u64, u64, c_int, *const c_char, u32);
 type OnPermissionDismissed = extern "C" fn(u64, u64);
 type OnJsDialog = extern "C" fn(u64, u64, c_int, *const c_char, *const c_char, *const c_char);
 type OnDevToolsResult = extern "C" fn(u64, *const c_char, *const c_char);
+type OnTabMetrics = extern "C" fn(u64, u64, *const c_char);
 type OnFindResult = extern "C" fn(u64, c_int, c_int, c_int);
 type OnFilterCheck = extern "C" fn(*const c_char) -> c_int;
 type OnRequestBlocked = extern "C" fn(u64);
@@ -70,6 +71,7 @@ struct Callbacks {
     on_site_cleared: OnResult,
     on_page_text: OnPageText,
     on_status: OnStatus,
+    on_tab_metrics: OnTabMetrics,
 }
 
 unsafe extern "C" {
@@ -133,6 +135,7 @@ unsafe extern "C" {
         text: *const c_char,
     ) -> c_int;
     fn ioncore_cef_devtools_open(tag: u64) -> c_int;
+    fn ioncore_cef_tab_metrics(tag: u64, seq: u64) -> c_int;
     fn ioncore_cef_find(
         tag: u64,
         text: *const c_char,
@@ -222,6 +225,11 @@ pub enum BridgeEvent {
         tag: u64,
         result: Result<String, String>,
     },
+    TabMetrics {
+        tag: u64,
+        seq: u64,
+        data: String,
+    },
     FindResult {
         tag: u64,
         count: u32,
@@ -307,6 +315,7 @@ static CALLBACKS: Callbacks = Callbacks {
     on_site_cleared,
     on_page_text,
     on_status,
+    on_tab_metrics,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -615,6 +624,19 @@ extern "C" fn on_devtools_result(tag: u64, url: *const c_char, error: *const c_c
         Err(callback_string(error))
     };
     push_event(BridgeEvent::DevTools { tag, result });
+}
+
+extern "C" fn on_tab_metrics(tag: u64, seq: u64, data: *const c_char) {
+    let data = if data.is_null() {
+        String::new()
+    } else {
+        // SAFETY: CEF passes a live NUL-terminated string for this callback.
+        unsafe { CStr::from_ptr(data) }
+            .to_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    push_event(BridgeEvent::TabMetrics { tag, seq, data });
 }
 
 fn cstring(text: &str) -> Option<CString> {
@@ -936,6 +958,15 @@ pub fn clear_cache() -> bool {
 pub fn devtools_open(tag: u64) -> bool {
     // SAFETY: `ioncore_cef_devtools_open` is a plain C call on the UI thread.
     let ok = unsafe { ioncore_cef_devtools_open(tag) };
+    ok != 0
+}
+
+/// Requests `Performance.getMetrics` for a browser tag via DevTools. The
+/// answer arrives as `BridgeEvent::TabMetrics`. Returns `false` when the
+/// browser is gone or DevTools is unavailable.
+pub fn tab_metrics(tag: u64, seq: u64) -> bool {
+    // SAFETY: `ioncore_cef_tab_metrics` is a plain C call on the UI thread.
+    let ok = unsafe { ioncore_cef_tab_metrics(tag, seq) };
     ok != 0
 }
 

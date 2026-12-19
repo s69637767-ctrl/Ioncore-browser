@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -27,6 +28,9 @@
 #include "include/cef_audio_handler.h"
 #include "include/cef_print_handler.h"
 #include "include/cef_task.h"
+#include "include/cef_scheme.h"
+#include "include/cef_urlrequest.h"
+#include "include/cef_response.h"
 #include "include/base/cef_bind.h"
 #include "include/base/cef_callback.h"
 #include "include/wrapper/cef_helpers.h"
@@ -56,6 +60,11 @@ const ioncore_cef_callbacks* g_callbacks = nullptr;
 uint32_t g_devtools_port = 0;
 std::atomic<int> g_devtools_message_id{1};
 std::map<uint64_t, CefRefPtr<CefBrowser>> g_browsers;
+// Pending Performance.getMetrics requests: DevTools message id -> (tag, seq).
+std::mutex g_metrics_mutex;
+std::map<int, std::pair<uint64_t, uint64_t>> g_metrics_requests;
+// Per-browser DevTools observers for performance metrics.
+std::map<uint64_t, CefRefPtr<CefDevToolsMessageObserver>> g_metrics_observers;
 std::map<uint64_t, View> g_views;
 std::string g_download_dir;
 std::string g_cache_path;
@@ -356,6 +365,10 @@ class ShellLifeSpanHandler : public CefLifeSpanHandler {
     (void)browser;
     DropPromptsFor(tag_);
     g_browsers.erase(tag_);
+    {
+      std::lock_guard<std::mutex> lock(g_metrics_mutex);
+      g_metrics_observers.erase(tag_);
+    }
     if (g_callbacks && g_callbacks->on_before_close) {
       g_callbacks->on_before_close(tag_);
     }
@@ -1092,6 +1105,288 @@ class DevToolsObserver : public CefDevToolsMessageObserver {
   IMPLEMENT_REFCOUNTING(DevToolsObserver);
 };
 
+// Delivers Performance.getMetrics answers for one browser tag to the shell.
+class MetricsObserver : public CefDevToolsMessageObserver {
+ public:
+  explicit MetricsObserver(uint64_t tag) : tag_(tag) {}
+
+  void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message_id,
+                              bool success, const void* result,
+                              size_t result_size) override {
+    std::pair<uint64_t, uint64_t> request;
+    {
+      std::lock_guard<std::mutex> lock(g_metrics_mutex);
+      auto it = g_metrics_requests.find(message_id);
+      if (it == g_metrics_requests.end() || it->second.first != tag_) {
+        return;
+      }
+      request = it->second;
+      g_metrics_requests.erase(it);
+    }
+    if (!g_callbacks || !g_callbacks->on_tab_metrics) {
+      return;
+    }
+    std::string body;
+    if (success && result) {
+      body.assign(static_cast<const char*>(result), result_size);
+    }
+    g_callbacks->on_tab_metrics(request.first, request.second, body.c_str());
+  }
+
+  bool OnDevToolsMessage(CefRefPtr<CefBrowser> browser, const void* message,
+                         size_t message_size) override {
+    return false;
+  }
+  void OnDevToolsEvent(CefRefPtr<CefBrowser> browser,
+                       const CefString& method, const void* params,
+                       size_t params_size) override {}
+  void OnDevToolsAgentAttached(CefRefPtr<CefBrowser> browser) override {}
+  void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {}
+
+ private:
+  uint64_t tag_;
+  IMPLEMENT_REFCOUNTING(MetricsObserver);
+};
+
+// Serves ioncore://suggest by proxying the engine autocomplete endpoints
+// (DuckDuckGo, Google, Bing all answer ["q",["s1",...]]).
+class SuggestResourceHandler : public CefResourceHandler {
+ public:
+  explicit SuggestResourceHandler(std::string url) : url_(std::move(url)) {}
+
+  bool Open(CefRefPtr<CefRequest> request, bool& handle_request,
+            CefRefPtr<CefCallback> callback) override;
+
+  void GetResponseHeaders(CefRefPtr<CefResponse> response,
+                          int64_t& response_length,
+                          CefString& redirectUrl) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    response->SetStatus(ready_ ? status_ : 200);
+    response->SetMimeType("application/json");
+    CefResponse::HeaderMap headers;
+    headers.insert(std::make_pair("Access-Control-Allow-Origin", CefString("*")));
+    response->SetHeaderMap(headers);
+    response_length = ready_ ? static_cast<int64_t>(body_.size()) : -1;
+    redirectUrl.clear();
+  }
+
+  bool Skip(int64_t bytes_to_skip, int64_t& bytes_skipped,
+            CefRefPtr<CefResourceSkipCallback> callback) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t skip = bytes_to_skip > 0 ? static_cast<size_t>(bytes_to_skip) : 0;
+    size_t remaining = body_.size() - std::min(offset_, body_.size());
+    size_t take = std::min(skip, remaining);
+    offset_ += take;
+    bytes_skipped = static_cast<int64_t>(take);
+    return true;
+  }
+
+  bool Read(void* data_out, int bytes_to_read, int& bytes_read,
+            CefRefPtr<CefResourceReadCallback> callback) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (offset_ >= body_.size() || !data_out || bytes_to_read <= 0) {
+      bytes_read = 0;
+      return false;
+    }
+    size_t chunk = std::min(static_cast<size_t>(bytes_to_read),
+                            body_.size() - offset_);
+    memcpy(data_out, body_.data() + offset_, chunk);
+    offset_ += chunk;
+    bytes_read = static_cast<int>(chunk);
+    return true;
+  }
+
+  void Cancel() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    canceled_ = true;
+    callback_ = nullptr;
+  }
+
+  const std::string& url() const { return url_; }
+
+  void StartRequest() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (canceled_) {
+        return;
+      }
+    }
+    CefRefPtr<CefRequest> fetch = CefRequest::Create();
+    fetch->SetMethod("GET");
+    fetch->SetURL(url_);
+    fetch->SetFlags(UR_FLAG_SKIP_CACHE | UR_FLAG_DISABLE_CACHE);
+    CefURLRequest::Create(fetch, new SuggestFetcher(this), nullptr);
+  }
+
+  void OnFetched(int status, const std::string& body) {
+    CefRefPtr<CefCallback> callback;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ready_ = true;
+      status_ = status == 200 ? 200 : 502;
+      body_ = status == 200 ? body : "[]";
+      callback = callback_;
+      callback_ = nullptr;
+    }
+    if (callback) {
+      callback->Continue();
+    }
+  }
+
+ private:
+  // Collects the proxied response bytes and signals completion.
+  class SuggestFetcher : public CefURLRequestClient {
+   public:
+    explicit SuggestFetcher(CefRefPtr<SuggestResourceHandler> owner)
+        : owner_(owner) {}
+
+    void OnRequestComplete(CefRefPtr<CefURLRequest> request) override {
+      int status = 0;
+      if (request->GetRequestStatus() == UR_SUCCESS &&
+          request->GetResponse()) {
+        status = request->GetResponse()->GetStatus();
+      }
+      if (owner_) {
+        CefRefPtr<SuggestResourceHandler> owner = owner_;
+        owner_ = nullptr;
+        owner->OnFetched(status, data_);
+      }
+    }
+
+    void OnDownloadData(CefRefPtr<CefURLRequest> request, const void* data,
+                        size_t size) override {
+      data_.append(static_cast<const char*>(data), size);
+    }
+
+    bool GetAuthCredentials(bool isProxy, const CefString& host, int port,
+                            const CefString& realm, const CefString& scheme,
+                            CefRefPtr<CefAuthCallback> callback) override {
+      return false;
+    }
+    void OnDownloadProgress(CefRefPtr<CefURLRequest> request,
+                            int64_t current, int64_t total) override {}
+    void OnUploadProgress(CefRefPtr<CefURLRequest> request, int64_t current,
+                          int64_t total) override {}
+
+   private:
+    CefRefPtr<SuggestResourceHandler> owner_;
+    std::string data_;
+    IMPLEMENT_REFCOUNTING(SuggestFetcher);
+  };
+
+  std::string url_;
+  std::mutex mutex_;
+  bool canceled_ = false;
+  bool ready_ = false;
+  int status_ = 200;
+  std::string body_;
+  size_t offset_ = 0;
+  CefRefPtr<CefCallback> callback_;
+  IMPLEMENT_REFCOUNTING(SuggestResourceHandler);
+};
+
+// Creates the upstream URL request on the UI thread, where CefURLRequest
+// requires a single-threaded task context.
+class SuggestStartTask : public CefTask {
+ public:
+  explicit SuggestStartTask(CefRefPtr<SuggestResourceHandler> handler)
+      : handler_(handler) {}
+
+  void Execute() override {
+    if (handler_) {
+      handler_->StartRequest();
+    }
+  }
+
+ private:
+  CefRefPtr<SuggestResourceHandler> handler_;
+  IMPLEMENT_REFCOUNTING(SuggestStartTask);
+};
+
+bool SuggestResourceHandler::Open(CefRefPtr<CefRequest> request,
+                                  bool& handle_request,
+                                  CefRefPtr<CefCallback> callback) {
+  handle_request = false;
+  if (url_.empty()) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ready_ = true;
+      status_ = 200;
+      body_ = "[]";
+    }
+    callback->Continue();
+    return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    callback_ = callback;
+  }
+  if (!CefPostTask(TID_UI, new SuggestStartTask(this))) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ready_ = true;
+      status_ = 500;
+      body_ = "[]";
+      callback_ = nullptr;
+    }
+    callback->Continue();
+  }
+  return true;
+}
+
+// Maps the suggest query to the engine autocomplete endpoint. The |q| value
+// stays percent-encoded exactly as received.
+std::string SuggestUpstreamUrl(const CefString& request_url) {
+  const std::string url = request_url.ToString();
+  size_t query = url.find('?');
+  if (query == std::string::npos) {
+    return std::string();
+  }
+  std::string engine = "duckduckgo";
+  std::string q;
+  std::string rest = url.substr(query + 1);
+  size_t start = 0;
+  while (start <= rest.size()) {
+    size_t end = rest.find('&', start);
+    std::string pair =
+        end == std::string::npos ? rest.substr(start) : rest.substr(start, end - start);
+    size_t equals = pair.find('=');
+    if (equals != std::string::npos) {
+      std::string key = pair.substr(0, equals);
+      std::string value = pair.substr(equals + 1);
+      if (key == "engine") {
+        engine = value;
+      } else if (key == "q") {
+        q = value;
+      }
+    }
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  if (engine == "google") {
+    return "https://www.google.com/complete/search?client=chrome&q=" + q;
+  }
+  if (engine == "bing") {
+    return "https://api.bing.com/osjson.aspx?query=" + q;
+  }
+  return "https://duckduckgo.com/ac/?type=list&q=" + q;
+}
+
+class SuggestSchemeFactory : public CefSchemeHandlerFactory {
+ public:
+  CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser> browser,
+                                       CefRefPtr<CefFrame> frame,
+                                       const CefString& scheme_name,
+                                       CefRefPtr<CefRequest> request) override {
+    return new SuggestResourceHandler(SuggestUpstreamUrl(request->GetURL()));
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(SuggestSchemeFactory);
+};
+
 class ShellApp : public CefApp, public CefBrowserProcessHandler {
  public:
   void OnBeforeCommandLineProcessing(
@@ -1120,6 +1415,20 @@ class ShellApp : public CefApp, public CefBrowserProcessHandler {
 
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
     return this;
+  }
+
+  void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
+    if (registrar) {
+      registrar->AddCustomScheme(
+          "ioncore", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
+                         CEF_SCHEME_OPTION_CORS_ENABLED |
+                         CEF_SCHEME_OPTION_FETCH_ENABLED);
+    }
+  }
+
+  void OnContextInitialized() override {
+    CefRegisterSchemeHandlerFactory("ioncore", "suggest",
+                                    new SuggestSchemeFactory());
   }
 
   void OnScheduleMessagePumpWork(int64_t delay_ms) override {
@@ -1168,6 +1477,9 @@ uint32_t PickFreePort() {
 extern "C" {
 
 int ioncore_cef_execute_process(int argc, char** argv) {
+  if (!AppInstance()) {
+    AppInstance() = new ShellApp();
+  }
   CefMainArgs main_args(argc, argv);
   return CefExecuteProcess(main_args, AppInstance(), nullptr);
 }
@@ -1513,6 +1825,40 @@ int ioncore_cef_devtools_open(uint64_t tag) {
   static_cast<DevToolsObserver*>(observer.get())->SetMessageId(message_id);
   it->second->GetHost()->ExecuteDevToolsMethod(message_id, "Target.getTargetInfo",
                                                nullptr);
+  return 1;
+}
+
+int ioncore_cef_tab_metrics(uint64_t tag, uint64_t seq) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return 0;
+  }
+  CefRefPtr<CefBrowserHost> host = it->second->GetHost();
+  CefRefPtr<CefDevToolsMessageObserver> observer;
+  bool first = false;
+  {
+    std::lock_guard<std::mutex> lock(g_metrics_mutex);
+    auto entry = g_metrics_observers.find(tag);
+    if (entry != g_metrics_observers.end()) {
+      observer = entry->second;
+    } else {
+      observer = new MetricsObserver(tag);
+      g_metrics_observers[tag] = observer;
+      first = true;
+    }
+  }
+  if (first) {
+    host->AddDevToolsMessageObserver(observer);
+    // Metrics accumulate from enablement time; send it once per browser.
+    host->ExecuteDevToolsMethod(g_devtools_message_id.fetch_add(1),
+                                "Performance.enable", nullptr);
+  }
+  int message_id = g_devtools_message_id.fetch_add(1);
+  {
+    std::lock_guard<std::mutex> lock(g_metrics_mutex);
+    g_metrics_requests[message_id] = std::make_pair(tag, seq);
+  }
+  host->ExecuteDevToolsMethod(message_id, "Performance.getMetrics", nullptr);
   return 1;
 }
 

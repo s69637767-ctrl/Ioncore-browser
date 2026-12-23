@@ -118,6 +118,10 @@ void ioncore_cef_set_focus(uint64_t tag, int focus);
 // separator or be an existing directory). Returns 1 on success.
 int ioncore_cef_set_download_dir(const char* directory);
 
+// Cancels an active download by its CEF item id. Returns 1 when a matching
+// active download was found and cancellation was requested.
+int ioncore_cef_cancel_download(uint64_t id);
+
 // Executes |code| in the main frame of |tag| (UTF-8 JavaScript source).
 int ioncore_cef_execute_js(uint64_t tag, const char* code);
 

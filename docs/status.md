@@ -676,3 +676,49 @@ CPU, правила перестановки и drop в/из группы. Жи�
 операции); CPU-процесс рендерера общий для вкладок одного renderer-процесса
 CEF, поэтому значение может включать несколько вкладок; анимации панелей —
 fade без sliding/scale; drag-группы ограничены чипами первой пары групп.
+
+## Этап 14 — живой AI, история и загрузки, поиск и навигационные шорткаты
+
+Этап 14 завершён. AI: панель AI и Page AI используют сохранённые
+`AI endpoint`/`AI model`/`AI key` (или `IONCORE_AI_*` как fallback, модель по
+умолчанию `gpt-4o-mini`); `ioncore-net` разрешает OpenAI-compatible
+`/v1/chat/completions` по HTTPS через строгий DoH-транспорт и plaintext HTTP
+только для loopback (`localhost`, `127.0.0.1`, `[::1]`, например локальная
+Ollama), произвольный HTTP и HTTP для загрузок по-прежнему запрещены.
+Page AI извлекает текст активной вкладки (лимит 64 KiB в CEF, затем сжатие
+пробелов и обрезка до 12 000 символов), показывает состояния загрузки текста/
+ответа, окрашивает ошибки (`AI error: ...`) и получил кнопку очистки диалога;
+сетевые ошибки, таймауты и HTTP 401/403/404/429/5xx переводятся в понятные
+сообщения.
+
+История (`Ctrl+H`): по завершении загрузки активной вкладки HTTP(S)-адрес,
+заголовок и время пишутся в SQLite; `--private` не читает и не пишет историю.
+Панель History получила поле поиска по URL и заголовку (SQLite `LIKE` с
+экранированием `%`/`_`), кнопку Clear, открытие строки в новой вкладке и
+пустое состояние при отсутствии совпадений.
+
+Загрузки (`Ctrl+J`): `CefDownloadHandler` сохраняет файлы в стандартную папку
+загрузок; панель показывает имя, процент, скорость или статус, отменяет
+активную загрузку через новый FFI `ioncore_cef_cancel_download`
+(`CefDownloadItemCallback::Cancel`, хранится по id до завершения) и открывает
+файл или папку после завершения.
+
+Поиск по странице: `Ctrl+F`/`Esc`, поле запроса, счётчик совпадений, кнопки
+Next/Previous и `Enter`/`Shift+Enter`. Навигационные шорткаты: `Ctrl+Tab`/
+`Ctrl+Shift+Tab`, `Ctrl+1..8`, `Ctrl+9` (последняя вкладка), масштаб
+`Ctrl++`/`Ctrl+-`/`Ctrl+0` (включая Numpad).
+
+Проверки: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+--offline --locked -- -D warnings`; `cargo clippy -p ioncore --features
+cef-shell --all-targets --offline --locked -- -D warnings`;
+`cargo test --workspace --offline --locked`; `cargo test -p ioncore --features
+cef-shell --offline --locked` (70 passed, 1 ignored); browser smoke
+`--browser-smoke https://example.com/ --x11` — «visible pixels verified (CPU
+paint fallback)». Добавлены unit-тесты на loopback HTTP/запрет публичного
+HTTP, ошибки AI и обрезку текста, фильтр истории с литеральными `%`/`_`,
+форматирование прогресса/скорости загрузок, hit-test панелей History/Downloads
+и кнопок Page AI/Clear/Find, а также отображение слотов вкладок `Ctrl+1..9`.
+
+Ограничения этапа 14: живой ручной UI-прогон не выполнялся (только unit-тесты
+и браузерный smoke); отмена загрузки опирается на `CefDownloadItemCallback`
+текущей CEF-сессии; plaintext HTTP для AI разрешён только на loopback-адреса.

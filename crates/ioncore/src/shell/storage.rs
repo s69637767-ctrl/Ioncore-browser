@@ -181,6 +181,7 @@ enum Request {
     ListHistory {
         seq: u64,
         limit: usize,
+        query: String,
     },
     ListBookmarks {
         seq: u64,
@@ -360,8 +361,8 @@ impl StorageService {
         })
     }
 
-    pub fn list_history(&self, seq: u64, limit: usize) -> bool {
-        self.send(Request::ListHistory { seq, limit })
+    pub fn list_history(&self, seq: u64, limit: usize, query: String) -> bool {
+        self.send(Request::ListHistory { seq, limit, query })
     }
 
     pub fn list_bookmarks(&self, seq: u64, limit: usize) -> bool {
@@ -516,12 +517,13 @@ impl StorageService {
 fn generate_and_store(
     runtime: &Runtime,
     profile: &Profile,
+    settings: &ai::AiSettings,
     domain: &str,
     url: &str,
     prompt: &str,
     at: i64,
 ) -> Result<SiteRule, String> {
-    let config = ai::AiConfig::from_env()?;
+    let config = settings.resolve()?;
     let client = profile.https_client().map_err(error_text)?;
     let rule = runtime.block_on(ai::generate_rule(&client, &config, domain, url, prompt, at))?;
     runtime
@@ -667,9 +669,15 @@ fn run(
                 at,
             } => {
                 let result = match profile.as_ref() {
-                    Some(profile) if !profile.is_private() => {
-                        generate_and_store(&runtime, profile, &domain, &url, &prompt, at)
-                    }
+                    Some(profile) if !profile.is_private() => generate_and_store(
+                        &runtime,
+                        profile,
+                        &ai_settings,
+                        &domain,
+                        &url,
+                        &prompt,
+                        at,
+                    ),
                     Some(_) => Err("AI rules disabled in private mode".into()),
                     None => Err("storage is closing".into()),
                 };
@@ -765,10 +773,10 @@ fn run(
                 };
                 let _ = events.try_send(StorageEvent::SessionLoaded { seq, result });
             }
-            Request::ListHistory { seq, limit } => {
+            Request::ListHistory { seq, limit, query } => {
                 let result = match profile.as_ref() {
                     Some(profile) if !profile.is_private() => runtime
-                        .block_on(profile.list_history(limit))
+                        .block_on(profile.search_history(query, limit))
                         .map_err(error_text),
                     Some(_) => Err("history disabled in private mode".into()),
                     None => Err("storage is closing".into()),

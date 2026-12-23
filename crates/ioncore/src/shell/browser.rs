@@ -768,6 +768,19 @@ fn history_eligible(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+/// Maps a `Ctrl+1..9` shortcut slot to a zero-based tab index; slot 9 always
+/// selects the last tab, matching browser conventions.
+fn tab_slot_index(slot: usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    if slot >= 9 {
+        return Some(count - 1);
+    }
+    let index = slot.checked_sub(1)?;
+    (index < count).then_some(index)
+}
+
 fn modifier_flags(state: ModifiersState) -> u32 {
     let mut flags = 0;
     if state.shift_key() {
@@ -980,6 +993,7 @@ pub struct Shell {
     ai_editor: Option<Editor>,
     panel: Panel,
     downloads: Vec<DownloadStatus>,
+    download_times: HashMap<u64, (u64, Instant)>,
     active_rule: Option<SiteRule>,
     rule_seq: u64,
     rule_action_seq: u64,
@@ -1032,6 +1046,8 @@ pub struct Shell {
     zoom_level: f64,
     zoom_seq: u64,
     history_rows: Vec<SearchHit>,
+    history_query: String,
+    history_edit: Option<Editor>,
     bookmark_rows: Vec<SearchHit>,
     list_seq: u64,
     closed_tabs: Vec<(String, String)>,
@@ -1162,6 +1178,7 @@ impl Shell {
             ai_editor: None,
             panel: Panel::None,
             downloads: Vec::new(),
+            download_times: HashMap::new(),
             active_rule: None,
             rule_seq: 0,
             rule_action_seq: 0,
@@ -1214,6 +1231,8 @@ impl Shell {
             zoom_level: 0.0,
             zoom_seq: 0,
             history_rows: Vec::new(),
+            history_query: String::new(),
+            history_edit: None,
             bookmark_rows,
             list_seq: 0,
             closed_tabs: Vec::new(),
@@ -1603,6 +1622,11 @@ impl Shell {
                 zoom_percent: (self.zoom_level.abs() > f64::EPSILON)
                     .then(|| zoom_percent(self.zoom_level)),
                 history: &self.history_rows,
+                history_query: &self.history_query,
+                history_editing: self
+                    .history_edit
+                    .as_ref()
+                    .map(|editor| (editor.text.as_str(), editor.cursor, editor.selection())),
                 bookmarks: &self.bookmark_rows,
                 blocked: self.blocked_chip(),
                 context: self.context.as_ref().map(|menu| {
@@ -1939,6 +1963,7 @@ impl Shell {
                     state: 1,
                     total: 0,
                     received: 0,
+                    speed: 0,
                 });
                 self.set_status(format!("Screenshot saved: {path}"));
             }
@@ -2565,12 +2590,28 @@ impl Shell {
         self.list_seq += 1;
         match self.panel {
             Panel::History => {
-                self.storage.list_history(self.list_seq, 200);
+                if self.storage.is_private() {
+                    self.history_rows.clear();
+                    self.ui_dirty = true;
+                } else {
+                    self.storage
+                        .list_history(self.list_seq, 200, self.history_query.clone());
+                }
             }
             Panel::Bookmarks => {
                 self.storage.list_bookmarks(self.list_seq, 200);
             }
             _ => {}
+        }
+    }
+
+    fn clear_history(&mut self) {
+        if self.storage.is_private() {
+            self.set_status("History is disabled in private mode");
+            return;
+        }
+        if !self.storage.clear_history() {
+            self.set_status("History clear rejected by full storage queue");
         }
     }
 
@@ -2591,6 +2632,138 @@ impl Shell {
             Ok(_) => self.set_status(format!("Opened {path}")),
             Err(error) => self.set_status(format!("Cannot open {path}: {error}")),
         }
+    }
+
+    fn open_download_folder(&mut self, index: usize) {
+        let len = self.downloads.len();
+        let Some(download) = len
+            .checked_sub(index + 1)
+            .and_then(|offset| self.downloads.get(offset))
+        else {
+            return;
+        };
+        if download.state != 1 {
+            self.set_status("Download is not complete yet");
+            return;
+        }
+        let path = PathBuf::from(&download.path);
+        let folder = path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.clone());
+        let folder_text = folder.to_string_lossy().into_owned();
+        match std::process::Command::new("xdg-open").arg(&folder).spawn() {
+            Ok(_) => self.set_status(format!("Opened {folder_text}")),
+            Err(error) => self.set_status(format!("Cannot open {folder_text}: {error}")),
+        }
+    }
+
+    fn cancel_download(&mut self, index: usize) {
+        let Some(offset) = self.downloads.len().checked_sub(index + 1) else {
+            return;
+        };
+        let Some(download) = self.downloads.get(offset) else {
+            return;
+        };
+        if download.state != 0 {
+            self.set_status("Download is not active");
+            return;
+        }
+        let id = download.id;
+        if !cef::cancel_download(id) {
+            self.set_status("Download could not be cancelled");
+            return;
+        }
+        if let Some(download) = self.downloads.get_mut(offset) {
+            download.state = 2;
+            download.speed = 0;
+        }
+        self.download_times.remove(&id);
+        self.set_status("Download cancelled");
+        self.ui_dirty = true;
+    }
+
+    fn history_key(
+        &mut self,
+        event: &KeyEvent,
+        named: Option<NamedKey>,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    ) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        match named {
+            Some(NamedKey::Enter) => {
+                self.history_edit = None;
+                self.ui_dirty = true;
+                return;
+            }
+            Some(NamedKey::Escape) => {
+                self.history_edit = None;
+                self.history_query.clear();
+                self.refresh_lists();
+                return;
+            }
+            Some(NamedKey::Backspace) => {
+                if let Some(editor) = self.history_edit.as_mut() {
+                    editor.backspace();
+                }
+            }
+            Some(NamedKey::Delete) => {
+                if let Some(editor) = self.history_edit.as_mut() {
+                    editor.delete();
+                }
+            }
+            Some(NamedKey::Space) => {
+                if let Some(editor) = self.history_edit.as_mut() {
+                    editor.insert_char(' ');
+                }
+            }
+            Some(NamedKey::ArrowLeft) => {
+                if let Some(editor) = self.history_edit.as_mut() {
+                    editor.left(shift);
+                }
+                self.ui_dirty = true;
+                return;
+            }
+            Some(NamedKey::ArrowRight) => {
+                if let Some(editor) = self.history_edit.as_mut() {
+                    editor.right(shift);
+                }
+                self.ui_dirty = true;
+                return;
+            }
+            Some(NamedKey::Home) => {
+                if let Some(editor) = self.history_edit.as_mut() {
+                    editor.home(shift);
+                }
+                self.ui_dirty = true;
+                return;
+            }
+            Some(NamedKey::End) => {
+                if let Some(editor) = self.history_edit.as_mut() {
+                    editor.end(shift);
+                }
+                self.ui_dirty = true;
+                return;
+            }
+            _ => {
+                if !ctrl
+                    && !alt
+                    && let Some(text) = event.text.as_ref()
+                    && let Some(editor) = self.history_edit.as_mut()
+                {
+                    editor.insert_text(text);
+                }
+            }
+        }
+        if let Some(editor) = self.history_edit.as_ref() {
+            self.history_query = editor.text.clone();
+        }
+        self.refresh_lists();
+        self.ui_dirty = true;
     }
 
     fn open_tab(&mut self, url: &str) -> Result<(), String> {
@@ -2928,7 +3101,7 @@ impl Shell {
         let seq = self.list_seq;
         self.newtab_list_seq = seq;
         self.newtab_pending = 0b11;
-        self.storage.list_history(seq, 200);
+        self.storage.list_history(seq, 200, String::new());
         self.storage.list_bookmarks(seq, 200);
     }
 
@@ -3172,9 +3345,16 @@ impl Shell {
                 self.page_ai = None;
                 self.editor = None;
             }
+            if panel == Panel::History {
+                self.history_edit = None;
+                self.history_query.clear();
+            }
             if panel == Panel::History || panel == Panel::Bookmarks {
                 self.refresh_lists();
             }
+        }
+        if self.panel != Panel::History {
+            self.history_edit = None;
         }
         self.ui_dirty = true;
     }
@@ -3373,6 +3553,15 @@ impl Shell {
         let current = ids.iter().position(|id| *id == active).unwrap_or(0) as i32;
         let next = (current + delta).rem_euclid(ids.len() as i32) as usize;
         self.activate_tab(ids[next])
+    }
+
+    fn activate_tab_slot(&mut self, slot: usize) -> Result<(), String> {
+        let ids = self.tabs.ids();
+        let target = tab_slot_index(slot, ids.len()).and_then(|index| ids.get(index).copied());
+        match target {
+            Some(tag) => self.activate_tab(tag),
+            None => Ok(()),
+        }
     }
 
     fn on_popup(&mut self, url: &str) -> Result<(), String> {
@@ -3801,6 +3990,24 @@ impl Shell {
                         self.change_zoom(Some(-0.5));
                         return Ok(());
                     }
+                    KeyCode::Digit1 => return self.activate_tab_slot(1),
+                    KeyCode::Digit2 => return self.activate_tab_slot(2),
+                    KeyCode::Digit3 => return self.activate_tab_slot(3),
+                    KeyCode::Digit4 => return self.activate_tab_slot(4),
+                    KeyCode::Digit5 => return self.activate_tab_slot(5),
+                    KeyCode::Digit6 => return self.activate_tab_slot(6),
+                    KeyCode::Digit7 => return self.activate_tab_slot(7),
+                    KeyCode::Digit8 => return self.activate_tab_slot(8),
+                    KeyCode::Digit9 => return self.activate_tab_slot(9),
+                    KeyCode::Numpad1 => return self.activate_tab_slot(1),
+                    KeyCode::Numpad2 => return self.activate_tab_slot(2),
+                    KeyCode::Numpad3 => return self.activate_tab_slot(3),
+                    KeyCode::Numpad4 => return self.activate_tab_slot(4),
+                    KeyCode::Numpad5 => return self.activate_tab_slot(5),
+                    KeyCode::Numpad6 => return self.activate_tab_slot(6),
+                    KeyCode::Numpad7 => return self.activate_tab_slot(7),
+                    KeyCode::Numpad8 => return self.activate_tab_slot(8),
+                    KeyCode::Numpad9 => return self.activate_tab_slot(9),
                     KeyCode::Digit0 | KeyCode::Numpad0 => {
                         self.change_zoom(None);
                         return Ok(());
@@ -3883,6 +4090,15 @@ impl Shell {
                     self.close_find();
                     return Ok(());
                 }
+                if self.history_edit.is_some() {
+                    self.history_edit = None;
+                    self.ui_dirty = true;
+                    return Ok(());
+                }
+                if self.panel == Panel::History {
+                    self.toggle_panel(Panel::History);
+                    return Ok(());
+                }
                 if self.editor.is_some() {
                     self.cancel_editor();
                 } else if self.settings_edit.is_some() {
@@ -3919,6 +4135,10 @@ impl Shell {
         }
         if self.editor.is_some() {
             return self.editor_key(event, named, ctrl, alt, shift);
+        }
+        if self.history_edit.is_some() {
+            self.history_key(event, named, ctrl, alt, shift);
+            return Ok(());
         }
         if self.settings_edit.is_some() {
             return self.settings_key(event, named, shift);
@@ -3999,7 +4219,8 @@ impl Shell {
             return hit;
         }
         if self.panel != Panel::None
-            && let Some(hit) = ui::panel_hit_test(self.width, self.height, self.panel, x, y)
+            && let Some(hit) =
+                ui::panel_hit_test(self.width, self.height, self.panel, &self.downloads, x, y)
         {
             return hit;
         }
@@ -4185,6 +4406,8 @@ impl Shell {
                     Hit::PanelClose => {
                         self.panel = Panel::None;
                         self.ai_editor = None;
+                        self.history_edit = None;
+                        self.history_query.clear();
                         self.ui_dirty = true;
                         return Ok(());
                     }
@@ -4223,6 +4446,26 @@ impl Shell {
                         self.close_find();
                         return Ok(());
                     }
+                    Hit::FindPrev => {
+                        self.run_find(false);
+                        return Ok(());
+                    }
+                    Hit::FindNext => {
+                        self.run_find(true);
+                        return Ok(());
+                    }
+                    Hit::HistoryClear => {
+                        self.clear_history();
+                        return Ok(());
+                    }
+                    Hit::HistorySearch => {
+                        self.history_edit = Some(Editor::new(&self.history_query));
+                        self.editor = None;
+                        self.ai_editor = None;
+                        self.clear_hints();
+                        self.ui_dirty = true;
+                        return Ok(());
+                    }
                     Hit::MuteTab(tag) => {
                         let muted = !self.tabs.get(tag).is_some_and(|tab| tab.muted);
                         if let Some(tab) = self.tabs.get_mut(tag) {
@@ -4253,6 +4496,15 @@ impl Shell {
                     }
                     Hit::PageAiSubmit => {
                         return self.submit_page_ai();
+                    }
+                    Hit::PageAiClear => {
+                        if let Some(panel) = self.page_ai.as_mut() {
+                            panel.question = Editor::new("");
+                            panel.answer.clear();
+                            panel.pending_seq = None;
+                        }
+                        self.ui_dirty = true;
+                        return Ok(());
                     }
                     Hit::RestoreSession => {
                         self.dismiss_crash_banner(true);
@@ -4302,10 +4554,9 @@ impl Shell {
                     }
                     Hit::HistoryRow(index) => {
                         if let Some(url) = self.history_rows.get(index).map(|hit| hit.url.clone()) {
-                            self.clear_editor();
-                            self.panel = Panel::None;
-                            self.ui_dirty = true;
-                            return self.navigate(&url);
+                            self.history_edit = None;
+                            self.history_query.clear();
+                            return self.open_tab(&url);
                         }
                         return Ok(());
                     }
@@ -4321,6 +4572,14 @@ impl Shell {
                     }
                     Hit::DownloadOpen(index) => {
                         self.open_download(index);
+                        return Ok(());
+                    }
+                    Hit::DownloadCancel(index) => {
+                        self.cancel_download(index);
+                        return Ok(());
+                    }
+                    Hit::DownloadFolder(index) => {
+                        self.open_download_folder(index);
                         return Ok(());
                     }
                     Hit::GroupTabs => {
@@ -4347,6 +4606,8 @@ impl Shell {
                         if hit == Hit::Page && self.panel != Panel::None {
                             self.panel = Panel::None;
                             self.ai_editor = None;
+                            self.history_edit = None;
+                            self.history_query.clear();
                             self.ui_dirty = true;
                             return Ok(());
                         }
@@ -4787,6 +5048,11 @@ impl Shell {
                         }
                         self.active_rule = None;
                         self.remove_rule_injection();
+                        self.history_rows.clear();
+                        if self.panel == Panel::History {
+                            self.refresh_lists();
+                        }
+                        self.ui_dirty = true;
                     }
                     Err(error) => self.set_status(format!("History clear failed: {error}")),
                 },
@@ -5168,6 +5434,21 @@ impl Shell {
                     path,
                 } => {
                     let state = state.clamp(0, 2) as u8;
+                    let now = Instant::now();
+                    let measured =
+                        self.download_times
+                            .get(&id)
+                            .and_then(|(last_received, last_at)| {
+                                let elapsed = now.duration_since(*last_at).as_secs_f64();
+                                let delta = received.saturating_sub(*last_received);
+                                (elapsed >= 0.05 && delta > 0)
+                                    .then(|| (delta as f64 / elapsed) as u64)
+                            });
+                    if state == 0 {
+                        self.download_times.insert(id, (received, now));
+                    } else {
+                        self.download_times.remove(&id);
+                    }
                     if let Some(download) =
                         self.downloads.iter_mut().find(|download| download.id == id)
                     {
@@ -5177,6 +5458,13 @@ impl Shell {
                         if !path.is_empty() {
                             download.path = path;
                         }
+                        if state == 0 {
+                            if let Some(speed) = measured {
+                                download.speed = speed;
+                            }
+                        } else {
+                            download.speed = 0;
+                        }
                     } else {
                         self.downloads.push(DownloadStatus {
                             id,
@@ -5184,6 +5472,7 @@ impl Shell {
                             state,
                             total,
                             received,
+                            speed: if state == 0 { measured.unwrap_or(0) } else { 0 },
                         });
                         if self.downloads.len() > 64 {
                             let excess = self.downloads.len() - 64;
@@ -5505,6 +5794,18 @@ mod tests {
         assert!(script.contains("\\n"));
         assert!(!script.contains("</script>\n"));
         assert_eq!(js_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn tab_slots_select_first_eighth_and_last() {
+        assert_eq!(tab_slot_index(1, 3), Some(0));
+        assert_eq!(tab_slot_index(3, 3), Some(2));
+        assert_eq!(tab_slot_index(4, 3), None);
+        assert_eq!(tab_slot_index(8, 12), Some(7));
+        assert_eq!(tab_slot_index(9, 3), Some(2));
+        assert_eq!(tab_slot_index(9, 12), Some(11));
+        assert_eq!(tab_slot_index(1, 0), None);
+        assert_eq!(tab_slot_index(0, 3), None);
     }
 
     #[test]

@@ -193,6 +193,60 @@ pub struct DownloadStatus {
     pub state: u8,
     pub total: u64,
     pub received: u64,
+    pub speed: u64,
+}
+
+/// Percent complete for an active or finished download; 0 when the total size
+/// is unknown.
+pub fn download_percent(download: &DownloadStatus) -> u32 {
+    if download.total == 0 {
+        return 0;
+    }
+    let percent = (u128::from(download.received) * 100) / u128::from(download.total);
+    percent.min(100) as u32
+}
+
+/// Human-readable byte size used by download rows.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value < KB {
+        format!("{bytes} B")
+    } else if value < MB {
+        format!("{:.1} KB", value / KB)
+    } else if value < GB {
+        format!("{:.1} MB", value / MB)
+    } else {
+        format!("{:.1} GB", value / GB)
+    }
+}
+
+/// Progress percent, speed or completion status shown next to a download name.
+pub fn download_status_text(download: &DownloadStatus) -> String {
+    match download.state {
+        0 => {
+            let speed = if download.speed > 0 {
+                format!("{}/s", format_bytes(download.speed))
+            } else {
+                "starting".to_owned()
+            };
+            if download.total > 0 {
+                format!("{}%  {speed}", download_percent(download))
+            } else {
+                format!("{}  {speed}", format_bytes(download.received))
+            }
+        }
+        1 => {
+            if download.received > 0 {
+                format!("complete ({})", format_bytes(download.received))
+            } else {
+                "complete".to_owned()
+            }
+        }
+        _ => "failed".to_owned(),
+    }
 }
 
 /// View data for a site permission banner rendered over the page area.
@@ -357,7 +411,7 @@ pub fn find_input_rect(window_width: f32) -> Rect {
     Rect {
         x: bar.x + 8.0,
         y: bar.y + 5.0,
-        width: (bar.width - 84.0).max(60.0),
+        width: (bar.width - 148.0).max(60.0),
         height: bar.height - 10.0,
     }
 }
@@ -369,6 +423,28 @@ fn find_close_rect(bar: Rect) -> Rect {
         width: 18.0,
         height: bar.height - 8.0,
     }
+}
+
+fn find_prev_rect(bar: Rect) -> Rect {
+    Rect {
+        x: bar.x + bar.width - 76.0,
+        y: bar.y + 5.0,
+        width: 24.0,
+        height: bar.height - 10.0,
+    }
+}
+
+fn find_next_rect(bar: Rect) -> Rect {
+    Rect {
+        x: bar.x + bar.width - 48.0,
+        y: bar.y + 5.0,
+        width: 24.0,
+        height: bar.height - 10.0,
+    }
+}
+
+fn find_counter_x(bar: Rect) -> f32 {
+    bar.x + bar.width - 130.0
 }
 
 pub const BANNER_HEIGHT: f32 = 44.0;
@@ -607,6 +683,12 @@ pub fn overlay_hit_test(
             if find_close_rect(bar).contains(x, y) {
                 return Some(Hit::FindClose);
             }
+            if find_prev_rect(bar).contains(x, y) {
+                return Some(Hit::FindPrev);
+            }
+            if find_next_rect(bar).contains(x, y) {
+                return Some(Hit::FindNext);
+            }
             return Some(Hit::None);
         }
     }
@@ -666,6 +748,16 @@ fn page_ai_submit_rect(panel: Rect) -> Rect {
     }
 }
 
+fn page_ai_clear_rect(panel: Rect) -> Rect {
+    let submit = page_ai_submit_rect(panel);
+    Rect {
+        x: submit.x + submit.width + 8.0,
+        y: submit.y,
+        width: 80.0,
+        height: submit.height,
+    }
+}
+
 /// Hit-test for the page AI panel.
 pub fn page_ai_hit_test(window_width: f32, window_height: f32, x: f32, y: f32) -> Option<Hit> {
     let panel = page_ai_rect(window_width, window_height);
@@ -686,7 +778,79 @@ pub fn page_ai_hit_test(window_width: f32, window_height: f32, x: f32, y: f32) -
     if page_ai_submit_rect(panel).contains(x, y) {
         return Some(Hit::PageAiSubmit);
     }
+    if page_ai_clear_rect(panel).contains(x, y) {
+        return Some(Hit::PageAiClear);
+    }
     Some(Hit::None)
+}
+
+fn history_clear_rect(panel: Rect) -> Rect {
+    Rect {
+        x: panel.x + panel.width - 104.0,
+        y: panel.y + 4.0,
+        width: 72.0,
+        height: PANEL_HEADER_HEIGHT - 8.0,
+    }
+}
+
+fn history_input_rect(panel: Rect) -> Rect {
+    Rect {
+        x: panel.x + 10.0,
+        y: panel.y + PANEL_HEADER_HEIGHT + 4.0,
+        width: panel.width - 20.0,
+        height: 24.0,
+    }
+}
+
+const HISTORY_ROWS_TOP: f32 = PANEL_HEADER_HEIGHT + 32.0;
+
+fn download_row_rect(panel: Rect, index: usize) -> Rect {
+    Rect {
+        x: panel.x + 10.0,
+        y: panel.y + PANEL_HEADER_HEIGHT + 6.0 + index as f32 * PANEL_ROW_HEIGHT,
+        width: panel.width - 20.0,
+        height: PANEL_ROW_HEIGHT,
+    }
+}
+
+fn download_primary_rect(row: Rect) -> Rect {
+    Rect {
+        x: row.x + row.width - 124.0,
+        y: row.y + 2.0,
+        width: 58.0,
+        height: row.height - 4.0,
+    }
+}
+
+fn download_folder_rect(row: Rect) -> Rect {
+    Rect {
+        x: row.x + row.width - 62.0,
+        y: row.y + 2.0,
+        width: 58.0,
+        height: row.height - 4.0,
+    }
+}
+
+fn panel_row_rect(panel: Rect, panel_kind: Panel, index: usize) -> Rect {
+    let top = match panel_kind {
+        Panel::History => panel.y + HISTORY_ROWS_TOP,
+        _ => panel.y + PANEL_HEADER_HEIGHT + 6.0,
+    };
+    Rect {
+        x: panel.x + 10.0,
+        y: top + index as f32 * PANEL_ROW_HEIGHT,
+        width: panel.width - 20.0,
+        height: PANEL_ROW_HEIGHT,
+    }
+}
+
+fn panel_row_capacity(panel_kind: Panel) -> usize {
+    let used = match panel_kind {
+        Panel::History => HISTORY_ROWS_TOP,
+        Panel::Bookmarks => PANEL_HEADER_HEIGHT + 6.0,
+        _ => PANEL_HEADER_HEIGHT,
+    };
+    ((LIST_PANEL_HEIGHT - used) / PANEL_ROW_HEIGHT).max(0.0) as usize
 }
 
 fn panel_rect(window_width: f32, window_height: f32, panel: Panel) -> Option<Rect> {
@@ -777,6 +941,11 @@ pub enum Hit {
     PageAiPrompt,
     PageAiMode(u8),
     PageAiSubmit,
+    PageAiClear,
+    HistoryClear,
+    HistorySearch,
+    FindPrev,
+    FindNext,
     ClearSite,
     RuleToggle,
     RuleDelete,
@@ -803,6 +972,8 @@ pub enum Hit {
     SettingsClearData,
     SettingsFullscreen,
     DownloadOpen(usize),
+    DownloadCancel(usize),
+    DownloadFolder(usize),
     GroupTabs,
     UngroupTabs,
     ClearSelection,
@@ -927,6 +1098,7 @@ pub fn panel_hit_test(
     window_width: f32,
     window_height: f32,
     panel: Panel,
+    downloads: &[DownloadStatus],
     x: f32,
     y: f32,
 ) -> Option<Hit> {
@@ -954,30 +1126,56 @@ pub fn panel_hit_test(
             }
         }
     }
-    let header_bottom = rect.y + PANEL_HEADER_HEIGHT;
-    let rows = match panel {
-        Panel::Downloads => 5,
-        Panel::History | Panel::Bookmarks => {
-            ((LIST_PANEL_HEIGHT - PANEL_HEADER_HEIGHT - 8.0) / PANEL_ROW_HEIGHT) as usize
+    if panel == Panel::History {
+        if history_clear_rect(rect).contains(x, y) {
+            return Some(Hit::HistoryClear);
         }
-        Panel::Ai | Panel::PageAi | Panel::Settings | Panel::None => 0,
-    };
-    if y >= header_bottom && y < header_bottom + rows as f32 * PANEL_ROW_HEIGHT {
-        let index = ((y - header_bottom) / PANEL_ROW_HEIGHT) as usize;
-        return match panel {
-            Panel::Downloads => Some(Hit::DownloadOpen(index)),
-            Panel::History => Some(Hit::HistoryRow(index)),
-            Panel::Bookmarks => Some(Hit::BookmarkRow(index)),
-            _ => Some(Hit::None),
-        };
+        if history_input_rect(rect).contains(x, y) {
+            return Some(Hit::HistorySearch);
+        }
     }
     match panel {
-        Panel::None
-        | Panel::Downloads
-        | Panel::History
-        | Panel::Bookmarks
-        | Panel::PageAi
-        | Panel::Settings => Some(Hit::None),
+        Panel::Downloads => {
+            for index in 0..5 {
+                let Some(download) = downloads
+                    .len()
+                    .checked_sub(index + 1)
+                    .and_then(|offset| downloads.get(offset))
+                else {
+                    break;
+                };
+                let row = download_row_rect(rect, index);
+                if !row.contains(x, y) {
+                    continue;
+                }
+                if download.state == 0 && download_primary_rect(row).contains(x, y) {
+                    return Some(Hit::DownloadCancel(index));
+                }
+                if download.state == 1 {
+                    if download_primary_rect(row).contains(x, y)
+                        || !download_folder_rect(row).contains(x, y)
+                    {
+                        return Some(Hit::DownloadOpen(index));
+                    }
+                    return Some(Hit::DownloadFolder(index));
+                }
+                return Some(Hit::None);
+            }
+            Some(Hit::None)
+        }
+        Panel::History | Panel::Bookmarks => {
+            let capacity = panel_row_capacity(panel);
+            for index in 0..capacity {
+                if panel_row_rect(rect, panel, index).contains(x, y) {
+                    return Some(if panel == Panel::History {
+                        Hit::HistoryRow(index)
+                    } else {
+                        Hit::BookmarkRow(index)
+                    });
+                }
+            }
+            Some(Hit::None)
+        }
         Panel::Ai => {
             if ai_input_rect(window_width, window_height).contains(x, y) {
                 return Some(Hit::AiPrompt);
@@ -993,6 +1191,7 @@ pub fn panel_hit_test(
             }
             Some(Hit::None)
         }
+        Panel::None | Panel::PageAi | Panel::Settings => Some(Hit::None),
     }
 }
 
@@ -1242,6 +1441,8 @@ pub struct UiState<'a> {
     pub find: Option<FindView<'a>>,
     pub zoom_percent: Option<u32>,
     pub history: &'a [SearchHit],
+    pub history_query: &'a str,
+    pub history_editing: Option<FieldView<'a>>,
     pub bookmarks: &'a [SearchHit],
     pub blocked: Option<(u32, bool)>,
     pub context: Option<Vec<String>>,
@@ -2003,6 +2204,11 @@ pub fn build(
                 painter.text(button.x + 10.0, button.y, button.height, label, 11.0, TEXT);
             }
         }
+        if state.panel == Panel::History {
+            let clear = history_clear_rect(panel);
+            painter.rounded(clear, 6.0, BG_PANEL_ROW, 1.0);
+            painter.text(clear.x + 10.0, clear.y, clear.height, "Clear", 11.0, TEXT);
+        }
         match state.panel {
             Panel::Downloads => {
                 if state.downloads.is_empty() {
@@ -2016,57 +2222,132 @@ pub fn build(
                     );
                 }
                 for (index, download) in state.downloads.iter().rev().take(5).enumerate() {
-                    let row_y =
-                        panel.y + PANEL_HEADER_HEIGHT + 6.0 + index as f32 * PANEL_ROW_HEIGHT;
+                    let row = download_row_rect(panel, index);
                     let name = std::path::Path::new(&download.path)
                         .file_name()
                         .and_then(|value| value.to_str())
                         .unwrap_or(&download.path);
-                    let state_text = match download.state {
+                    let label = format!("{name}  {}", download_status_text(download));
+                    let text_width = (row.width - 132.0).max(40.0);
+                    let visible = painter.elide(&label, 12.0, text_width);
+                    let color = match download.state {
+                        0 => TEXT_DIM,
+                        1 => TEXT,
+                        _ => TEXT_FAINT,
+                    };
+                    painter.text(row.x + 4.0, row.y, row.height, &visible, 12.0, color);
+                    match download.state {
                         0 => {
-                            if download.total > 0 {
-                                format!("{name}  {} / {} B", download.received, download.total)
-                            } else {
-                                format!("{name}  {} B", download.received)
-                            }
+                            let cancel = download_primary_rect(row);
+                            painter.rounded(cancel, 5.0, BG_BUTTON, 1.0);
+                            painter.text(
+                                cancel.x + 8.0,
+                                cancel.y,
+                                cancel.height,
+                                "Cancel",
+                                11.0,
+                                TEXT,
+                            );
                         }
-                        1 => format!("{name}  complete"),
-                        _ => format!("{name}  failed"),
-                    };
-                    let row = Rect {
-                        x: panel.x + 10.0,
-                        y: row_y,
-                        width: panel.width - 20.0,
-                        height: PANEL_ROW_HEIGHT,
-                    };
-                    painter.row_text(row, &state_text, 12.0, TEXT, 4.0);
+                        1 => {
+                            let open = download_primary_rect(row);
+                            painter.rounded(open, 5.0, BG_BUTTON, 1.0);
+                            painter.text(open.x + 13.0, open.y, open.height, "Open", 11.0, TEXT);
+                            let folder = download_folder_rect(row);
+                            painter.rounded(folder, 5.0, BG_BUTTON, 1.0);
+                            painter.text(
+                                folder.x + 8.0,
+                                folder.y,
+                                folder.height,
+                                "Folder",
+                                11.0,
+                                TEXT,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             Panel::History | Panel::Bookmarks => {
+                if state.panel == Panel::History {
+                    let input = history_input_rect(panel);
+                    painter.field(input, 7.0, BG_INPUT_EDIT, state.history_editing.is_some());
+                    let (query, cursor, selection) = match state.history_editing {
+                        Some((text, cursor, selection)) => (text, Some(cursor), selection),
+                        None => (state.history_query, None, None),
+                    };
+                    if let Some(selection) = selection {
+                        painter.selection_span(
+                            Rect {
+                                x: input.x + 8.0,
+                                y: input.y + 3.0,
+                                width: (input.width - 16.0).max(0.0),
+                                height: input.height - 6.0,
+                            },
+                            query,
+                            selection,
+                            12.0,
+                        );
+                    }
+                    if let Some(cursor) = cursor {
+                        let prefix = query.get(..cursor.min(query.len())).unwrap_or("");
+                        let cursor_x = input.x + 8.0 + painter.measure(prefix, 12.0);
+                        painter.caret(
+                            cursor_x.min(input.x + input.width - 4.0),
+                            input.y + 3.0,
+                            input.height - 6.0,
+                        );
+                    }
+                    if query.is_empty() {
+                        let placeholder =
+                            painter.elide("Search history", 12.0, (input.width - 16.0).max(0.0));
+                        painter.text(
+                            input.x + 8.0,
+                            input.y,
+                            input.height,
+                            &placeholder,
+                            12.0,
+                            TEXT_FAINT,
+                        );
+                    } else {
+                        let visible = painter.elide(query, 12.0, (input.width - 16.0).max(0.0));
+                        painter.text(input.x + 8.0, input.y, input.height, &visible, 12.0, TEXT);
+                    }
+                }
                 let rows = match state.panel {
                     Panel::History => state.history,
                     _ => state.bookmarks,
                 };
                 if rows.is_empty() {
+                    let empty = if state.panel == Panel::History
+                        && !state.history_query.trim().is_empty()
+                    {
+                        "No matches"
+                    } else {
+                        "Nothing here yet"
+                    };
+                    let top = if state.panel == Panel::History {
+                        panel.y + HISTORY_ROWS_TOP
+                    } else {
+                        panel.y + PANEL_HEADER_HEIGHT + 6.0
+                    };
                     painter.text(
                         panel.x + 12.0,
-                        panel.y + PANEL_HEADER_HEIGHT + 6.0,
+                        top,
                         PANEL_ROW_HEIGHT,
-                        "Nothing here yet",
+                        empty,
                         12.0,
                         TEXT_FAINT,
                     );
                 }
-                let capacity =
-                    ((LIST_PANEL_HEIGHT - PANEL_HEADER_HEIGHT - 8.0) / PANEL_ROW_HEIGHT) as usize;
+                let capacity = panel_row_capacity(state.panel);
                 for (index, row) in rows.iter().take(capacity).enumerate() {
-                    let row_y =
-                        panel.y + PANEL_HEADER_HEIGHT + 6.0 + index as f32 * PANEL_ROW_HEIGHT;
+                    let row_rect = panel_row_rect(panel, state.panel, index);
                     if index % 2 == 1 {
                         painter.rounded(
                             Rect {
                                 x: panel.x + 6.0,
-                                y: row_y,
+                                y: row_rect.y,
                                 width: panel.width - 12.0,
                                 height: PANEL_ROW_HEIGHT,
                             },
@@ -2079,12 +2360,6 @@ pub fn build(
                         row.url.clone()
                     } else {
                         format!("{} — {}", row.title, row.url)
-                    };
-                    let row_rect = Rect {
-                        x: panel.x + 10.0,
-                        y: row_y,
-                        width: panel.width - 20.0,
-                        height: PANEL_ROW_HEIGHT,
                     };
                     painter.row_text(row_rect, &label, 12.0, TEXT, 4.0);
                 }
@@ -2264,7 +2539,18 @@ pub fn build(
         } else {
             format!("{active}/{count}")
         };
-        painter.text(close.x - 52.0, bar.y, bar.height, &counter, 12.0, TEXT_DIM);
+        painter.text(
+            find_counter_x(bar),
+            bar.y,
+            bar.height,
+            &counter,
+            12.0,
+            TEXT_DIM,
+        );
+        for (rect, label) in [(find_prev_rect(bar), "‹"), (find_next_rect(bar), "›")] {
+            painter.rounded(rect, 5.0, BG_BUTTON, 1.0);
+            painter.text(rect.x + 7.0, rect.y, rect.height, label, 13.0, TEXT);
+        }
         painter.text(close.x + 3.0, close.y, close.height, "×", 13.0, TEXT_DIM);
     }
 
@@ -2455,12 +2741,17 @@ pub fn build(
         }
         let answer_bottom = panel.y + panel.height - 70.0;
         let mut line_y = panel.y + PANEL_HEADER_HEIGHT + 54.0;
+        let answer_color = if view.answer.starts_with("AI error:") {
+            [0.95, 0.52, 0.48]
+        } else {
+            TEXT
+        };
         for word in view.answer.split_whitespace() {
             if line_y >= answer_bottom {
                 break;
             }
             let line = painter.elide(word, 12.0, panel.width - 20.0);
-            painter.text(panel.x + 12.0, line_y, 16.0, &line, 12.0, TEXT);
+            painter.text(panel.x + 12.0, line_y, 16.0, &line, 12.0, answer_color);
             line_y += 16.0;
         }
         let input = page_ai_input_rect(panel);
@@ -2496,6 +2787,9 @@ pub fn build(
         let submit = page_ai_submit_rect(panel);
         painter.rounded(submit, 6.0, BG_INPUT, 1.0);
         painter.text(submit.x + 6.0, submit.y, submit.height, "Run", 12.0, TEXT);
+        let clear = page_ai_clear_rect(panel);
+        painter.rounded(clear, 6.0, BG_BUTTON, 1.0);
+        painter.text(clear.x + 6.0, clear.y, clear.height, "Clear", 12.0, TEXT);
         painter.opacity = 1.0;
     }
 
@@ -2969,6 +3263,8 @@ mod tests {
             find: None,
             zoom_percent: None,
             history: &[],
+            history_query: "",
+            history_editing: None,
             bookmarks: &[],
             blocked: None,
             context: None,
@@ -3026,6 +3322,8 @@ mod tests {
             find: None,
             zoom_percent: None,
             history: &[],
+            history_query: "",
+            history_editing: None,
             bookmarks: &[],
             blocked: None,
             context: None,
@@ -3101,6 +3399,7 @@ mod tests {
                 width,
                 height,
                 Panel::Downloads,
+                &[],
                 download_rect.x + 10.0,
                 download_rect.y + 10.0
             ),
@@ -3117,6 +3416,7 @@ mod tests {
                 width,
                 height,
                 Panel::Ai,
+                &[],
                 panel_close_rect(ai_rect).x + 2.0,
                 panel_close_rect(ai_rect).y + 2.0
             ),
@@ -3124,17 +3424,199 @@ mod tests {
         );
         let input = ai_input_rect(width, height);
         assert_eq!(
-            panel_hit_test(width, height, Panel::Ai, input.x + 2.0, input.y + 2.0),
+            panel_hit_test(width, height, Panel::Ai, &[], input.x + 2.0, input.y + 2.0),
             Some(Hit::AiPrompt)
         );
         let generate = ai_button_rect(width, height, 0);
         assert_eq!(
-            panel_hit_test(width, height, Panel::Ai, generate.x + 2.0, generate.y + 2.0),
+            panel_hit_test(
+                width,
+                height,
+                Panel::Ai,
+                &[],
+                generate.x + 2.0,
+                generate.y + 2.0
+            ),
             Some(Hit::AiGenerate)
         );
         assert_eq!(
-            panel_hit_test(width, height, Panel::Ai, 900.0, CHROME_HEIGHT + 300.0),
+            panel_hit_test(width, height, Panel::Ai, &[], 900.0, CHROME_HEIGHT + 300.0),
             None
+        );
+    }
+
+    #[test]
+    fn download_status_text_covers_progress_speed_and_states() {
+        let mut download = DownloadStatus {
+            id: 1,
+            path: "/tmp/file.bin".into(),
+            state: 0,
+            total: 1024,
+            received: 512,
+            speed: 2048,
+        };
+        assert_eq!(download_percent(&download), 50);
+        assert_eq!(download_status_text(&download), "50%  2.0 KB/s");
+        download.total = 0;
+        assert_eq!(download_status_text(&download), "512 B  2.0 KB/s");
+        download.speed = 0;
+        assert_eq!(download_status_text(&download), "512 B  starting");
+        download.state = 1;
+        download.received = 2048;
+        assert_eq!(download_status_text(&download), "complete (2.0 KB)");
+        download.state = 2;
+        assert_eq!(download_status_text(&download), "failed");
+    }
+
+    #[test]
+    fn history_panel_search_and_clear_hit_testing() {
+        let width = 1000.0;
+        let height = 700.0;
+        let panel = panel_rect(width, height, Panel::History).unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        });
+        let input = history_input_rect(panel);
+        assert_eq!(
+            panel_hit_test(
+                width,
+                height,
+                Panel::History,
+                &[],
+                input.x + 4.0,
+                input.y + 4.0
+            ),
+            Some(Hit::HistorySearch)
+        );
+        let clear = history_clear_rect(panel);
+        assert_eq!(
+            panel_hit_test(
+                width,
+                height,
+                Panel::History,
+                &[],
+                clear.x + 4.0,
+                clear.y + 4.0
+            ),
+            Some(Hit::HistoryClear)
+        );
+        let row = panel_row_rect(panel, Panel::History, 0);
+        assert_eq!(
+            panel_hit_test(width, height, Panel::History, &[], row.x + 4.0, row.y + 4.0),
+            Some(Hit::HistoryRow(0))
+        );
+    }
+
+    #[test]
+    fn page_ai_clear_and_find_buttons_hit_test() {
+        let width = 1000.0;
+        let height = 700.0;
+        let panel = page_ai_rect(width, height);
+        let clear = page_ai_clear_rect(panel);
+        assert_eq!(
+            page_ai_hit_test(width, height, clear.x + 4.0, clear.y + 4.0),
+            Some(Hit::PageAiClear)
+        );
+        let bar = find_bar_rect(width);
+        let prev = find_prev_rect(bar);
+        assert_eq!(
+            overlay_hit_test(
+                width,
+                height,
+                Overlays {
+                    permission: false,
+                    dialog: false,
+                    find: true,
+                    context: None,
+                    crash_banner: false,
+                },
+                prev.x + 4.0,
+                prev.y + 4.0
+            ),
+            Some(Hit::FindPrev)
+        );
+        let next = find_next_rect(bar);
+        assert_eq!(
+            overlay_hit_test(
+                width,
+                height,
+                Overlays {
+                    permission: false,
+                    dialog: false,
+                    find: true,
+                    context: None,
+                    crash_banner: false,
+                },
+                next.x + 4.0,
+                next.y + 4.0
+            ),
+            Some(Hit::FindNext)
+        );
+    }
+
+    #[test]
+    fn download_panel_hit_targets_actions() {
+        let width = 1000.0;
+        let height = 700.0;
+        let panel = panel_rect(width, height, Panel::Downloads).unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        });
+        let row = download_row_rect(panel, 0);
+        let primary = download_primary_rect(row);
+        let folder = download_folder_rect(row);
+        let active = [DownloadStatus {
+            id: 7,
+            path: "/tmp/a.bin".into(),
+            state: 0,
+            total: 10,
+            received: 1,
+            speed: 0,
+        }];
+        assert_eq!(
+            panel_hit_test(
+                width,
+                height,
+                Panel::Downloads,
+                &active,
+                primary.x + 4.0,
+                primary.y + 4.0
+            ),
+            Some(Hit::DownloadCancel(0))
+        );
+        let done = [DownloadStatus {
+            id: 7,
+            path: "/tmp/a.bin".into(),
+            state: 1,
+            total: 10,
+            received: 10,
+            speed: 0,
+        }];
+        assert_eq!(
+            panel_hit_test(
+                width,
+                height,
+                Panel::Downloads,
+                &done,
+                primary.x + 4.0,
+                primary.y + 4.0
+            ),
+            Some(Hit::DownloadOpen(0))
+        );
+        assert_eq!(
+            panel_hit_test(
+                width,
+                height,
+                Panel::Downloads,
+                &done,
+                folder.x + 4.0,
+                folder.y + 4.0
+            ),
+            Some(Hit::DownloadFolder(0))
         );
     }
 
@@ -3152,6 +3634,7 @@ mod tests {
             state: 0,
             total: 2,
             received: 1,
+            speed: 0,
         };
     }
 }

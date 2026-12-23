@@ -127,6 +127,7 @@ unsafe extern "C" {
         unmodified_character: u16,
     );
     fn ioncore_cef_set_download_dir(directory: *const c_char) -> c_int;
+    fn ioncore_cef_cancel_download(id: u64) -> c_int;
     fn ioncore_cef_ime_commit(tag: u64, text: *const u16, length: usize) -> c_int;
     fn ioncore_cef_execute_js(tag: u64, code: *const c_char) -> c_int;
     fn ioncore_cef_frame_action(tag: u64, action: c_int) -> c_int;
@@ -941,6 +942,13 @@ pub fn set_download_dir(directory: &Path) -> bool {
     };
     // SAFETY: the path is a live NUL-terminated string for the call.
     unsafe { ioncore_cef_set_download_dir(directory.as_ptr()) != 0 }
+}
+
+/// Cancels an active download by its CEF item id. Returns `false` when the
+/// download is unknown or already finished.
+pub fn cancel_download(id: u64) -> bool {
+    // SAFETY: pure scalar C ABI call on the UI thread.
+    unsafe { ioncore_cef_cancel_download(id) != 0 }
 }
 
 /// Commits composed text (UTF-16, BMP and astral) through the OSR IME path.

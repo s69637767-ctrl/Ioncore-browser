@@ -3,6 +3,7 @@
 //! HTTPS client in `ioncore-net`; configuration comes only from environment
 //! variables and secrets are never logged.
 
+use ioncore_net::NetError;
 use ioncore_storage::SiteRule;
 
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -24,6 +25,7 @@ impl AiConfig {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| "AI endpoint is not configured; set IONCORE_AI_ENDPOINT".to_owned())?;
+        validate_ai_endpoint(&endpoint)?;
         let model = std::env::var("IONCORE_AI_MODEL")
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -37,6 +39,45 @@ impl AiConfig {
             model,
             api_key,
         })
+    }
+}
+
+/// Shared endpoint policy: HTTPS everywhere (strict DoH transport) and
+/// plaintext HTTP only for loopback hosts such as a local Ollama server.
+pub fn validate_ai_endpoint(endpoint: &str) -> Result<(), String> {
+    ioncore_net::validate_endpoint(endpoint.trim())
+        .map_err(|_| "AI endpoint must be https:// or localhost http://".to_owned())
+}
+
+/// Maps transport failures to actionable, non-secret error messages.
+pub fn describe_ai_error(error: &NetError) -> String {
+    match error {
+        NetError::Status(code @ (401 | 403)) => {
+            format!("AI authorization failed (HTTP {code}); check the API key")
+        }
+        NetError::Status(404) => "AI endpoint not found (HTTP 404); check the endpoint URL".into(),
+        NetError::Status(429) => "AI rate limit reached (HTTP 429)".into(),
+        NetError::Status(code) if *code >= 500 => format!("AI server error (HTTP {code})"),
+        NetError::Status(code) => format!("AI request failed (HTTP {code})"),
+        NetError::Tls(_) => format!("AI TLS error: {error}"),
+        NetError::Io(_)
+        | NetError::Timeout
+        | NetError::Dns(_)
+        | NetError::NoAddresses
+        | NetError::Blocked
+        | NetError::Busy
+        | NetError::InvalidName => {
+            format!("AI network error: {error}")
+        }
+        NetError::Http(message) if message.contains("timed out") => {
+            "AI network error: request timed out".into()
+        }
+        NetError::Http(message) if message.contains("response exceeds limit") => {
+            "AI response is too large".into()
+        }
+        NetError::Http(_) | NetError::Url(_) | NetError::Endpoint(_) => {
+            format!("AI request failed: {error}")
+        }
     }
 }
 
@@ -347,6 +388,9 @@ pub async fn generate_rule(
     if domain.trim().is_empty() || domain.len() > 253 {
         return Err("invalid rule domain".into());
     }
+    if config.model.trim().is_empty() {
+        return Err("AI model is not configured".into());
+    }
     if prompt.trim().is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
         return Err("prompt is empty or too long".into());
     }
@@ -359,7 +403,7 @@ pub async fn generate_rule(
             MAX_RESPONSE_BYTES,
         )
         .await
-        .map_err(|error| format!("AI request failed: {error}"))?;
+        .map_err(|error| describe_ai_error(&error))?;
     let content = parse_completion_response(&response)?;
     let (css, js) = parse_rule_content(&content)?;
     Ok(SiteRule {
@@ -449,12 +493,11 @@ impl PageMode {
 /// cutting on a char boundary.
 pub fn trim_page_text(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut end = collapsed.len().min(MAX_PAGE_TEXT_CHARS * 4);
-    while end > 0 && !collapsed.is_char_boundary(end) {
-        end -= 1;
-    }
-    let _ = MAX_PAGE_TEXT_CHARS;
-    collapsed[..end].to_owned()
+    let end = collapsed
+        .char_indices()
+        .nth(MAX_PAGE_TEXT_CHARS)
+        .map_or(collapsed.len(), |(index, _)| index);
+    collapsed[..end].trim_end().to_owned()
 }
 
 /// Builds the chat-completions body for a page-context request.
@@ -512,7 +555,7 @@ pub async fn page_answer(
             MAX_RESPONSE_BYTES,
         )
         .await
-        .map_err(|error| format!("AI request failed: {error}"))?;
+        .map_err(|error| describe_ai_error(&error))?;
     let content = parse_completion_response(&response)?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -543,10 +586,9 @@ impl AiSettings {
                 "endpoint" => {
                     if value.is_empty() {
                         settings.endpoint = None;
-                    } else if value.starts_with("https://") {
-                        settings.endpoint = Some(value.to_owned());
                     } else {
-                        return Err("AI endpoint must be https://".into());
+                        validate_ai_endpoint(value)?;
+                        settings.endpoint = Some(value.to_owned());
                     }
                 }
                 "model" => {
@@ -574,14 +616,12 @@ impl AiSettings {
             .clone()
             .or_else(|| from_env("IONCORE_AI_ENDPOINT"))
             .ok_or_else(|| "AI endpoint is not configured; set IONCORE_AI_ENDPOINT".to_owned())?;
-        if !endpoint.starts_with("https://") {
-            return Err("AI endpoint must be https://".into());
-        }
+        validate_ai_endpoint(&endpoint)?;
         let model = self
             .model
             .clone()
             .or_else(|| from_env("IONCORE_AI_MODEL"))
-            .ok_or_else(|| "AI model is not configured; set IONCORE_AI_MODEL".to_owned())?;
+            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
         let api_key = self
             .api_key
             .clone()
@@ -618,9 +658,39 @@ mod page_tests {
         assert_eq!(trim_page_text(raw), "hello world \u{1F600}尾");
         let long = "word ".repeat(5_000);
         let trimmed = trim_page_text(&long);
-        assert!(trimmed.len() <= MAX_PAGE_TEXT_CHARS * 4);
+        assert!(trimmed.chars().count() <= MAX_PAGE_TEXT_CHARS);
+        assert!(trimmed.chars().count() >= MAX_PAGE_TEXT_CHARS - 1);
+        assert!(!trimmed.ends_with(' '));
         assert!(trimmed.is_char_boundary(trimmed.len()));
+        let wide = "я".repeat(MAX_PAGE_TEXT_CHARS + 100);
+        let trimmed = trim_page_text(&wide);
+        assert_eq!(trimmed.chars().count(), MAX_PAGE_TEXT_CHARS);
         assert_eq!(trim_page_text("   "), "");
+    }
+
+    #[test]
+    fn reports_actionable_transport_and_auth_errors() {
+        assert!(
+            describe_ai_error(&NetError::Status(401)).contains("authorization failed (HTTP 401)")
+        );
+        assert!(describe_ai_error(&NetError::Status(403)).contains("check the API key"));
+        assert!(describe_ai_error(&NetError::Status(404)).contains("endpoint not found"));
+        assert!(describe_ai_error(&NetError::Status(429)).contains("rate limit"));
+        assert!(describe_ai_error(&NetError::Status(502)).contains("server error (HTTP 502)"));
+        assert!(describe_ai_error(&NetError::Status(418)).contains("HTTP 418"));
+        assert!(
+            describe_ai_error(&NetError::Http("request timed out".into())).contains("timed out")
+        );
+        assert!(
+            describe_ai_error(&NetError::Http("response exceeds limit".into()))
+                .contains("too large")
+        );
+        let io = NetError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(describe_ai_error(&io).contains("network error"));
+        assert!(validate_ai_endpoint("http://localhost:11434/v1").is_ok());
+        assert!(validate_ai_endpoint("http://127.0.0.1:8080/v1").is_ok());
+        assert!(validate_ai_endpoint("http://api.example.com/v1").is_err());
+        assert!(validate_ai_endpoint("file:///tmp/socket").is_err());
     }
 
     #[test]
@@ -647,12 +717,19 @@ mod page_tests {
         assert_eq!(settings.endpoint.as_deref(), Some("https://a.test/v1"));
         assert!(!settings.is_empty());
         assert!(AiSettings::parse_line("endpoint=http://a.test").is_err());
+        assert!(AiSettings::parse_line("endpoint=http://localhost:11434/v1").is_ok());
+        assert!(AiSettings::parse_line("endpoint=http://127.0.0.1:11434/v1").is_ok());
         assert!(AiSettings::parse_line("bogus=1").is_err());
         assert!(AiSettings::parse_line("endpoint=").is_ok());
         assert!(AiSettings::default().resolve().is_err());
         let resolved = AiSettings::parse_line("endpoint=https://a.test/v1 model=m")?.resolve()?;
         assert_eq!(resolved.endpoint, "https://a.test/v1");
         assert_eq!(resolved.model, "m");
+        let defaults = AiSettings::parse_line("endpoint=http://localhost:11434/v1")?.resolve()?;
+        assert_eq!(defaults.model, DEFAULT_MODEL);
+        assert_eq!(defaults.endpoint, "http://localhost:11434/v1");
+        let config = AiConfig::from_env();
+        assert!(config.is_err());
         Ok(())
     }
 

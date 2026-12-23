@@ -2,7 +2,11 @@
 //! resolver, connected by IP with TLS SNI/hostname verification, and never fall
 //! back to system DNS, plaintext or redirects. Intended for JSON API calls.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
@@ -36,6 +40,12 @@ struct Endpoint {
     port: u16,
     host_header: String,
     path: String,
+    tls: bool,
+}
+
+/// Validates an endpoint URL under the shared HTTPS/loopback-HTTP policy.
+pub fn validate_endpoint(endpoint: &str) -> Result<(), NetError> {
+    parse_endpoint(endpoint).map(|_| ())
 }
 
 fn parse_endpoint(endpoint: &str) -> Result<Endpoint, NetError> {
@@ -45,14 +55,29 @@ fn parse_endpoint(endpoint: &str) -> Result<Endpoint, NetError> {
         ));
     }
     let url = Url::parse(endpoint).map_err(|_| NetError::Url("invalid endpoint URL"))?;
-    if url.scheme() != "https" {
-        return Err(NetError::Url("only https endpoints are allowed"));
-    }
+    let tls = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => return Err(NetError::Url("only https endpoints are allowed")),
+    };
     if !url.username().is_empty() || url.password().is_some() {
         return Err(NetError::Url("endpoint credentials are not allowed"));
     }
     if url.fragment().is_some() {
         return Err(NetError::Url("endpoint fragment is not allowed"));
+    }
+    if !tls {
+        let loopback = match url.host() {
+            Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(address)) => address.is_loopback(),
+            Some(Host::Ipv6(address)) => address.is_loopback(),
+            None => false,
+        };
+        if !loopback {
+            return Err(NetError::Url(
+                "plaintext HTTP is only allowed for loopback endpoints",
+            ));
+        }
     }
     let host = match url.host().ok_or(NetError::Url("endpoint has no host"))? {
         Host::Domain(domain) => domain.to_owned(),
@@ -70,7 +95,7 @@ fn parse_endpoint(endpoint: &str) -> Result<Endpoint, NetError> {
     }
     let host_header = if host.contains(':') {
         format!("[{host}]:{port}")
-    } else if port == 443 {
+    } else if (tls && port == 443) || (!tls && port == 80) {
         host.clone()
     } else {
         format!("{host}:{port}")
@@ -88,7 +113,28 @@ fn parse_endpoint(endpoint: &str) -> Result<Endpoint, NetError> {
         port,
         host_header,
         path,
+        tls,
     })
+}
+
+fn local_addresses(host: &str) -> Result<Vec<IpAddr>, NetError> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        if !address.is_loopback() {
+            return Err(NetError::Url(
+                "plaintext HTTP is only allowed for loopback endpoints",
+            ));
+        }
+        return Ok(vec![address]);
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]);
+    }
+    Err(NetError::Url(
+        "plaintext HTTP is only allowed for loopback endpoints",
+    ))
 }
 
 fn build_request(
@@ -372,10 +418,7 @@ async fn read_response<S: AsyncRead + Unpin>(
 ) -> Result<Vec<u8>, NetError> {
     let (head, body) = fetch_head(stream).await?;
     if !(200..=299).contains(&head.status) {
-        return Err(NetError::Http(format!(
-            "endpoint returned HTTP status {}",
-            head.status
-        )));
+        return Err(NetError::Status(head.status));
     }
     let mut collected = Vec::new();
     {
@@ -421,7 +464,11 @@ impl HttpsClient {
         max_response: usize,
     ) -> Result<String, NetError> {
         let request = build_request(endpoint, bearer, body)?;
-        let addresses = self.resolver.lookup(&endpoint.host).await?;
+        let addresses = if endpoint.tls {
+            self.resolver.lookup(&endpoint.host).await?
+        } else {
+            local_addresses(&endpoint.host)?
+        };
         let mut last_error = None;
         let mut stream = None;
         for address in addresses {
@@ -442,16 +489,23 @@ impl HttpsClient {
         let Some(stream) = stream else {
             return Err(last_error.unwrap_or(NetError::NoAddresses));
         };
-        let server_name = ServerName::try_from(endpoint.host.clone())
-            .map_err(|_| NetError::Url("endpoint host is not a valid TLS name"))?;
-        let connector = TlsConnector::from(self.tls.clone());
-        let mut tls = connector
-            .connect(server_name, stream)
-            .await
-            .map_err(|error| NetError::Tls(error.to_string()))?;
-        tls.write_all(&request).await?;
-        tls.flush().await?;
-        let response = read_response(&mut tls, max_response).await?;
+        let response = if endpoint.tls {
+            let server_name = ServerName::try_from(endpoint.host.clone())
+                .map_err(|_| NetError::Url("endpoint host is not a valid TLS name"))?;
+            let connector = TlsConnector::from(self.tls.clone());
+            let mut tls = connector
+                .connect(server_name, stream)
+                .await
+                .map_err(|error| NetError::Tls(error.to_string()))?;
+            tls.write_all(&request).await?;
+            tls.flush().await?;
+            read_response(&mut tls, max_response).await?
+        } else {
+            let mut stream = stream;
+            stream.write_all(&request).await?;
+            stream.flush().await?;
+            read_response(&mut stream, max_response).await?
+        };
         String::from_utf8(response)
             .map_err(|_| NetError::Http("response body is not valid UTF-8".into()))
     }
@@ -536,6 +590,11 @@ impl HttpsClient {
         }
         tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
             let mut target = parse_endpoint(endpoint)?;
+            if !target.tls {
+                return Err(NetError::Url(
+                    "only https endpoints are allowed for downloads",
+                ));
+            }
             for _ in 0..=MAX_REDIRECTS {
                 let mut tls = self.connect(&target).await?;
                 let (head, prefix) = Self::get_once(&mut tls, &target).await?;
@@ -558,10 +617,7 @@ impl HttpsClient {
                     continue;
                 }
                 if !(200..=299).contains(&head.status) {
-                    return Err(NetError::Http(format!(
-                        "endpoint returned HTTP status {}",
-                        head.status
-                    )));
+                    return Err(NetError::Status(head.status));
                 }
                 return stream_body(&mut tls, &head, prefix, max_response, sink).await;
             }
@@ -658,12 +714,26 @@ mod tests {
             "https://api.example.com/v1#frag",
             "not a url",
             "https://api.example.com/a\nb",
+            "http://127.0.0.1.evil.test/v1",
+            "http://192.168.1.1/v1",
         ] {
             assert!(
                 matches!(parse_endpoint(invalid), Err(NetError::Url(_))),
                 "{invalid}"
             );
         }
+        for allowed in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            let endpoint = parse_endpoint(allowed)?;
+            assert!(!endpoint.tls, "{allowed}");
+            assert!(endpoint.port == 11434, "{allowed}");
+        }
+        assert!(validate_endpoint("https://api.example.com/v1").is_ok());
+        assert!(validate_endpoint("http://localhost:11434/v1").is_ok());
+        assert!(validate_endpoint("http://api.example.com/v1").is_err());
         let request = build_request(&endpoint, Some("token"), "{\"a\":1}")?;
         let text = std::str::from_utf8(&request)?;
         assert!(text.starts_with("POST /v1/chat?q=1 HTTP/1.1\r\n"));
@@ -906,9 +976,68 @@ mod tests {
         });
         assert!(matches!(
             read_response(&mut client, 16).await,
-            Err(NetError::Http(_))
+            Err(NetError::Status(302))
         ));
         writer.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn posts_plain_http_to_loopback_only() -> Result<(), Error> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let head_end = loop {
+                let read = stream.read(&mut chunk).await?;
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            };
+            let head = std::str::from_utf8(&request[..head_end])?.to_owned();
+            assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+            assert!(head.contains(&format!("Host: 127.0.0.1:{port}\r\n")));
+            assert!(head.contains("Content-Type: application/json\r\n"));
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .ok_or("missing length")?
+                .parse()?;
+            let mut body = request[head_end + 4..].to_vec();
+            while body.len() < length {
+                let read = stream.read(&mut chunk).await?;
+                assert!(read > 0);
+                body.extend_from_slice(&chunk[..read]);
+            }
+            assert_eq!(&body[..length], b"{\"model\":\"local\"}");
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
+                )
+                .await?;
+            stream.flush().await?;
+            Ok::<_, Error>(())
+        });
+        let resolver = DohResolver::new(super::super::DohEndpoint::provisioned()?)?;
+        let client = HttpsClient::new(resolver)?;
+        let response = client
+            .post_json(
+                &format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                None,
+                "{\"model\":\"local\"}",
+                1024,
+            )
+            .await?;
+        assert_eq!(response, "hello world");
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        let error = client
+            .post_json(&format!("https://127.0.0.1:{port}/v1"), None, "{}", 1024)
+            .await;
+        assert!(error.is_err());
         Ok(())
     }
 }
@@ -1170,7 +1299,7 @@ mod get_tests {
             client
                 .get_stream(&format!("https://cdn.test:{port}/error"), 1024, &mut sink)
                 .await,
-            Err(NetError::Http(_))
+            Err(NetError::Status(404))
         ));
         assert!(matches!(
             client

@@ -433,6 +433,30 @@ async fn zoom_round_trip_and_panel_lists_are_ordered()
 }
 
 #[tokio::test]
+async fn history_search_filters_literally_by_title_and_url()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Storage::open(dir.path().join("browser.db"), 2).await?;
+    db.record_visit(page("https://a.test/100%_page", "Rust guide"), 10, None)
+        .await?;
+    db.record_visit(page("https://b.test/other", "Cooking"), 20, None)
+        .await?;
+    let rust = db.search_history("rust".into(), 10).await?;
+    assert_eq!(rust.len(), 1);
+    assert_eq!(rust[0].url, "https://a.test/100%_page");
+    let literal = db.search_history("100%_".into(), 10).await?;
+    assert_eq!(literal.len(), 1);
+    assert!(db.search_history("100X".into(), 10).await?.is_empty());
+    assert!(db.search_history("%".into(), 10).await?.len() == 1);
+    assert_eq!(db.search_history(String::new(), 10).await?.len(), 2);
+    assert!(matches!(
+        db.search_history("x".repeat(4097), 10).await,
+        Err(StorageError::Invalid(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn filter_allow_round_trip_and_v5_migration()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;

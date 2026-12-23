@@ -226,6 +226,14 @@ impl Profile {
         self.history()?.list_history(limit).await
     }
 
+    pub async fn search_history(
+        &self,
+        query: String,
+        limit: usize,
+    ) -> StorageResult<Vec<SearchHit>> {
+        self.history()?.search_history(query, limit).await
+    }
+
     pub async fn list_bookmarks(&self, limit: usize) -> StorageResult<Vec<SearchHit>> {
         self.history()?.list_bookmarks(limit).await
     }

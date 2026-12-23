@@ -19,7 +19,7 @@ use tokio::{
 };
 
 mod https;
-pub use https::HttpsClient;
+pub use https::{HttpsClient, validate_endpoint};
 
 #[cfg(feature = "cef-doh")]
 mod cef;
@@ -53,6 +53,8 @@ pub enum NetError {
     Tls(String),
     #[error("HTTP response error: {0}")]
     Http(String),
+    #[error("endpoint returned HTTP status {0}")]
+    Status(u16),
 }
 
 /// Bootstrap addresses must be provisioned by trusted configuration, never by

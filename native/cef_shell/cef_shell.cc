@@ -69,6 +69,8 @@ std::map<int, std::pair<uint64_t, uint64_t>> g_metrics_requests;
 // Per-browser DevTools observers for performance metrics.
 std::map<uint64_t, CefRefPtr<CefDevToolsMessageObserver>> g_metrics_observers;
 std::map<uint64_t, View> g_views;
+// Latest cancellation callback per active download id (UI thread only).
+std::map<uint64_t, CefRefPtr<CefDownloadItemCallback>> g_download_callbacks;
 std::string g_download_dir;
 std::string g_cache_path;
 bool g_clear_pending = false;
@@ -654,11 +656,7 @@ class ShellDownloadHandler : public CefDownloadHandler {
                          CefRefPtr<CefDownloadItem> download_item,
                          CefRefPtr<CefDownloadItemCallback> callback) override {
     (void)browser;
-    (void)callback;
     if (!download_item || !download_item->IsValid()) {
-      return;
-    }
-    if (!g_callbacks || !g_callbacks->on_download_update) {
       return;
     }
     int state = 0;
@@ -667,14 +665,23 @@ class ShellDownloadHandler : public CefDownloadHandler {
     } else if (download_item->IsCanceled() || download_item->IsInterrupted()) {
       state = 2;
     }
+    const uint64_t id = download_item->GetId();
+    if (state == 0 && callback) {
+      g_download_callbacks[id] = callback;
+    } else {
+      g_download_callbacks.erase(id);
+    }
+    if (!g_callbacks || !g_callbacks->on_download_update) {
+      return;
+    }
     const int64_t raw_total = download_item->GetTotalBytes();
     const int64_t raw_received = download_item->GetReceivedBytes();
     const uint64_t total = raw_total > 0 ? static_cast<uint64_t>(raw_total) : 0;
     const uint64_t received =
         raw_received > 0 ? static_cast<uint64_t>(raw_received) : 0;
     const std::string path = download_item->GetFullPath().ToString();
-    g_callbacks->on_download_update(tag_, download_item->GetId(), state, total,
-                                    received, path.c_str());
+    g_callbacks->on_download_update(tag_, id, state, total, received,
+                                    path.c_str());
   }
 
  private:
@@ -1702,6 +1709,7 @@ void ioncore_cef_shutdown(void) {
   g_views.clear();
   g_permissions.clear();
   g_js_dialogs.clear();
+  g_download_callbacks.clear();
   g_download_dir.clear();
   g_cache_path.clear();
   g_clear_pending = false;
@@ -1835,6 +1843,17 @@ int ioncore_cef_set_download_dir(const char* directory) {
     return 0;
   }
   g_download_dir = directory;
+  return 1;
+}
+
+int ioncore_cef_cancel_download(uint64_t id) {
+  auto it = g_download_callbacks.find(id);
+  if (it == g_download_callbacks.end() || !it->second) {
+    return 0;
+  }
+  CefRefPtr<CefDownloadItemCallback> callback = it->second;
+  g_download_callbacks.erase(it);
+  callback->Cancel();
   return 1;
 }
 

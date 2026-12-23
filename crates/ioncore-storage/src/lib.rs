@@ -146,6 +146,20 @@ fn validate_session(tabs: &[SessionTab]) -> Result<()> {
     Ok(())
 }
 
+/// Escapes LIKE wildcards so user input matches literally inside `%...%`.
+fn like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
 // The extension's C entry point is process-static. Register once before any
 // worker opens a connection; never unregister while connections may exist.
 fn register_vec() -> Result<()> {
@@ -344,18 +358,25 @@ impl Database {
         Ok(level)
     }
 
-    fn list_history(&self, limit: usize) -> Result<Vec<SearchHit>> {
+    fn search_history(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         if !(1..=1000).contains(&limit) {
             return Err(StorageError::Invalid("history limit must be 1..=1000"));
         }
+        if query.len() > 4096 {
+            return Err(StorageError::Invalid("history query too long"));
+        }
+        let trimmed = query.trim();
+        let pattern = like_pattern(trimmed);
         Ok(self
             .connection
             .prepare(
                 "SELECT p.id,p.url,p.title FROM pages p
                  JOIN history h ON h.page_id=p.id
-                 GROUP BY p.id ORDER BY MAX(h.visited_at) DESC LIMIT ?1",
+                 WHERE ?1 = '' OR p.url LIKE ?2 ESCAPE '\\'
+                    OR p.title LIKE ?2 ESCAPE '\\'
+                 GROUP BY p.id ORDER BY MAX(h.visited_at) DESC LIMIT ?3",
             )?
-            .query_map([limit as i64], |row| {
+            .query_map(params![trimmed, pattern, limit as i64], |row| {
                 Ok(SearchHit {
                     id: row.get(0)?,
                     url: row.get(1)?,
@@ -364,6 +385,10 @@ impl Database {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn list_history(&self, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_history("", limit)
     }
 
     fn list_bookmarks(&self, limit: usize) -> Result<Vec<SearchHit>> {
@@ -869,6 +894,12 @@ impl Storage {
     }
     pub async fn list_history(&self, limit: usize) -> Result<Vec<SearchHit>> {
         self.call(move |db| db.list_history(limit)).await
+    }
+    pub async fn search_history(&self, query: String, limit: usize) -> Result<Vec<SearchHit>> {
+        if query.len() > 4096 {
+            return Err(StorageError::Invalid("history query too long"));
+        }
+        self.call(move |db| db.search_history(&query, limit)).await
     }
     pub async fn list_bookmarks(&self, limit: usize) -> Result<Vec<SearchHit>> {
         self.call(move |db| db.list_bookmarks(limit)).await

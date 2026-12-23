@@ -37,6 +37,9 @@
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
+#include "include/cef_process_message.h"
+#include "include/cef_render_process_handler.h"
+#include "include/cef_values.h"
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_parser.h"
 #include "include/cef_permission_handler.h"
@@ -941,7 +944,8 @@ class ShellClient : public CefClient {
         context_(new ShellContextMenuHandler(tag)),
         request_(new ShellRequestHandler(tag)),
         audio_(new ShellAudioHandler(tag)),
-        print_(new ShellPrintHandler()) {}
+        print_(new ShellPrintHandler()),
+        tag_(tag) {}
 
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return render_; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return life_; }
@@ -964,6 +968,29 @@ class ShellClient : public CefClient {
   CefRefPtr<CefAudioHandler> GetAudioHandler() override { return audio_; }
   CefRefPtr<CefPrintHandler> GetPrintHandler() override { return print_; }
 
+  bool OnProcessMessageReceived(
+      CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+      CefProcessId source_process,
+      CefRefPtr<CefProcessMessage> message) override {
+    (void)browser;
+    (void)frame;
+    if (source_process != PID_RENDERER || !message) {
+      return false;
+    }
+    if (message->GetName().ToString() != "ioncore_pid") {
+      return false;
+    }
+    CefRefPtr<CefListValue> args = message->GetArgumentList();
+    if (!args || args->GetSize() < 1) {
+      return false;
+    }
+    int pid = args->GetInt(0);
+    if (g_callbacks && g_callbacks->on_tab_pid) {
+      g_callbacks->on_tab_pid(tag_, pid);
+    }
+    return true;
+  }
+
  private:
   CefRefPtr<ShellRenderHandler> render_;
   CefRefPtr<ShellLifeSpanHandler> life_;
@@ -977,6 +1004,7 @@ class ShellClient : public CefClient {
   CefRefPtr<ShellRequestHandler> request_;
   CefRefPtr<ShellAudioHandler> audio_;
   CefRefPtr<ShellPrintHandler> print_;
+  const uint64_t tag_;
   IMPLEMENT_REFCOUNTING(ShellClient);
 };
 
@@ -1387,8 +1415,143 @@ class SuggestSchemeFactory : public CefSchemeHandlerFactory {
   IMPLEMENT_REFCOUNTING(SuggestSchemeFactory);
 };
 
+// Handles the new tab page's bookmark CRUD requests on the IO thread: replies
+// immediately and forwards the query string to the UI thread callback.
+class BookmarkCommandHandler : public CefResourceHandler {
+ public:
+  explicit BookmarkCommandHandler(std::string query)
+      : query_(std::move(query)) {}
+
+  bool Open(CefRefPtr<CefRequest> request, bool& handle_request,
+            CefRefPtr<CefCallback> callback) override {
+    (void)request;
+    (void)callback;
+    handle_request = true;
+    body_ = "{\"ok\":true}";
+    CefPostTask(TID_UI, new BookmarkNotifyTask(query_));
+    return true;
+  }
+
+  void GetResponseHeaders(CefRefPtr<CefResponse> response,
+                          int64_t& response_length,
+                          CefString& redirectUrl) override {
+    response->SetStatus(200);
+    response->SetMimeType("application/json");
+    CefResponse::HeaderMap headers;
+    headers.insert(std::make_pair("Access-Control-Allow-Origin", CefString("*")));
+    headers.insert(std::make_pair("Cache-Control", CefString("no-store")));
+    response->SetHeaderMap(headers);
+    response_length = static_cast<int64_t>(body_.size());
+    redirectUrl.clear();
+  }
+
+  bool Skip(int64_t bytes_to_skip, int64_t& bytes_skipped,
+            CefRefPtr<CefResourceSkipCallback> callback) override {
+    (void)callback;
+    size_t skip = bytes_to_skip > 0 ? static_cast<size_t>(bytes_to_skip) : 0;
+    size_t remaining = body_.size() - std::min(offset_, body_.size());
+    size_t take = std::min(skip, remaining);
+    offset_ += take;
+    bytes_skipped = static_cast<int64_t>(take);
+    return true;
+  }
+
+  bool Read(void* data_out, int bytes_to_read, int& bytes_read,
+            CefRefPtr<CefResourceReadCallback> callback) override {
+    (void)callback;
+    if (offset_ >= body_.size() || !data_out || bytes_to_read <= 0) {
+      bytes_read = 0;
+      return false;
+    }
+    size_t chunk =
+        std::min(static_cast<size_t>(bytes_to_read), body_.size() - offset_);
+    memcpy(data_out, body_.data() + offset_, chunk);
+    offset_ += chunk;
+    bytes_read = static_cast<int>(chunk);
+    return true;
+  }
+
+  void Cancel() override {}
+
+ private:
+  class BookmarkNotifyTask : public CefTask {
+   public:
+    explicit BookmarkNotifyTask(const std::string& query) : query_(query) {}
+    void Execute() override {
+      if (g_callbacks && g_callbacks->on_newtab_command) {
+        g_callbacks->on_newtab_command(query_.c_str());
+      }
+    }
+   private:
+    std::string query_;
+    IMPLEMENT_REFCOUNTING(BookmarkNotifyTask);
+  };
+
+  std::string query_;
+  std::string body_;
+  size_t offset_ = 0;
+  IMPLEMENT_REFCOUNTING(BookmarkCommandHandler);
+};
+
+std::string BookmarkQueryFromUrl(const CefString& request_url) {
+  const std::string url = request_url.ToString();
+  size_t query = url.find('?');
+  if (query == std::string::npos) {
+    return std::string();
+  }
+  return url.substr(query + 1);
+}
+
+class BookmarksSchemeFactory : public CefSchemeHandlerFactory {
+ public:
+  CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser> browser,
+                                       CefRefPtr<CefFrame> frame,
+                                       const CefString& scheme_name,
+                                       CefRefPtr<CefRequest> request) override {
+    (void)browser;
+    (void)frame;
+    (void)scheme_name;
+    return new BookmarkCommandHandler(BookmarkQueryFromUrl(request->GetURL()));
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(BookmarksSchemeFactory);
+};
+
+// Answers renderer-process requests (currently only the pid handshake).
+class ShellRenderProcessHandler : public CefRenderProcessHandler {
+ public:
+  bool OnProcessMessageReceived(
+      CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+      CefProcessId source_process,
+      CefRefPtr<CefProcessMessage> message) override {
+    (void)browser;
+    if (source_process != PID_BROWSER || !message || !frame) {
+      return false;
+    }
+    if (message->GetName().ToString() != "ioncore_get_pid") {
+      return false;
+    }
+    CefRefPtr<CefProcessMessage> reply =
+        CefProcessMessage::Create("ioncore_pid");
+    CefRefPtr<CefListValue> args = reply->GetArgumentList();
+    if (!args) {
+      return false;
+    }
+    args->SetSize(1);
+    args->SetInt(0, static_cast<int>(getpid()));
+    frame->SendProcessMessage(PID_BROWSER, reply);
+    return true;
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(ShellRenderProcessHandler);
+};
+
 class ShellApp : public CefApp, public CefBrowserProcessHandler {
  public:
+  ShellApp() : render_process_(new ShellRenderProcessHandler()) {}
+
   void OnBeforeCommandLineProcessing(
       const CefString& process_type,
       CefRefPtr<CefCommandLine> command_line) override {
@@ -1417,6 +1580,10 @@ class ShellApp : public CefApp, public CefBrowserProcessHandler {
     return this;
   }
 
+  CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override {
+    return render_process_;
+  }
+
   void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
     if (registrar) {
       registrar->AddCustomScheme(
@@ -1429,6 +1596,8 @@ class ShellApp : public CefApp, public CefBrowserProcessHandler {
   void OnContextInitialized() override {
     CefRegisterSchemeHandlerFactory("ioncore", "suggest",
                                     new SuggestSchemeFactory());
+    CefRegisterSchemeHandlerFactory("ioncore", "bookmarks",
+                                    new BookmarksSchemeFactory());
   }
 
   void OnScheduleMessagePumpWork(int64_t delay_ms) override {
@@ -1438,6 +1607,7 @@ class ShellApp : public CefApp, public CefBrowserProcessHandler {
   }
 
  private:
+  CefRefPtr<ShellRenderProcessHandler> render_process_;
   IMPLEMENT_REFCOUNTING(ShellApp);
 };
 
@@ -1859,6 +2029,21 @@ int ioncore_cef_tab_metrics(uint64_t tag, uint64_t seq) {
     g_metrics_requests[message_id] = std::make_pair(tag, seq);
   }
   host->ExecuteDevToolsMethod(message_id, "Performance.getMetrics", nullptr);
+  return 1;
+}
+
+int ioncore_cef_request_pid(uint64_t tag) {
+  auto it = g_browsers.find(tag);
+  if (it == g_browsers.end() || !it->second) {
+    return 0;
+  }
+  CefRefPtr<CefFrame> frame = it->second->GetMainFrame();
+  if (!frame) {
+    return 0;
+  }
+  CefRefPtr<CefProcessMessage> message =
+      CefProcessMessage::Create("ioncore_get_pid");
+  frame->SendProcessMessage(PID_RENDERER, message);
   return 1;
 }
 

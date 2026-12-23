@@ -80,6 +80,12 @@ typedef struct ioncore_cef_callbacks {
   // DevTools Performance.getMetrics answer for a tab (raw JSON; may be
   // empty on failure). |seq| echoes the request sequence number.
   void (*on_tab_metrics)(uint64_t tag, uint64_t seq, const char* data);
+  // Renderer process id reported for a tab (requested via
+  // ioncore_cef_request_pid); 0 when unavailable.
+  void (*on_tab_pid)(uint64_t tag, int pid);
+  // Bookmark CRUD command sent by the new tab page through
+  // ioncore://bookmarks?<query> (percent-encoded query string).
+  void (*on_newtab_command)(const char* query);
 } ioncore_cef_callbacks;
 
 // Returns >= 0 when this process is a CEF subprocess and must exit with that
@@ -156,6 +162,10 @@ int ioncore_cef_devtools_open(uint64_t tag);
 // delivered through on_tab_metrics with the same |seq|. Returns 1 when the
 // request was sent and 0 when the tag is unknown.
 int ioncore_cef_tab_metrics(uint64_t tag, uint64_t seq);
+
+// Asks the renderer process serving |tag| for its pid. The answer arrives
+// through on_tab_pid. Returns 1 when the message was sent.
+int ioncore_cef_request_pid(uint64_t tag);
 
 // Runs find-in-page; an empty |text| stops finding and clears the selection.
 void ioncore_cef_find(uint64_t tag, const char* text, int forward,

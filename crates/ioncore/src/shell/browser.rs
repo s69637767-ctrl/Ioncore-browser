@@ -21,6 +21,7 @@ use crate::{
     shell::{
         cef::{self, BridgeEvent},
         clipboard::{ClipboardEvent, ClipboardService},
+        config,
         font::{self, Atlas},
         hints::HINT_LIMIT,
         omnibox,
@@ -120,6 +121,8 @@ fn permission_kind_code(permissions: u32) -> i64 {
 /// Internal new-tab page URL shown in the tab strip.
 pub const NEWTAB_URL: &str = "ioncore://newtab";
 
+const PANEL_ANIM_SECS: f32 = 0.13;
+
 /// Search engines selectable in the settings panel.
 pub const SEARCH_ENGINES: [(&str, &str); 3] = [
     ("DuckDuckGo", "https://duckduckgo.com/?q="),
@@ -144,24 +147,24 @@ pub fn newtab_html(
         .copied()
         .unwrap_or("duckduckgo");
     let mut tiles = String::new();
-    for (url, label) in bookmarks.iter().take(8) {
-        let label = label
-            .chars()
-            .take(28)
-            .collect::<String>()
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+    for (index, (url, label)) in bookmarks.iter().enumerate() {
+        let label: String = label.chars().take(28).collect();
         let host = url_host(url).unwrap_or_else(|| url.clone());
-        let url = url.replace('&', "&amp;").replace('"', "&quot;");
         tiles.push_str(&format!(
-            "<a class=\"q\" href=\"{url}\"><span>{label}</span><i>{host}</i></a>"
+            "<div class=\"tile\"><a class=\"q\" href=\"{url}\"><span>{label}</span><i>{host}</i></a><button class=\"tiledel\" data-i=\"{index}\" title=\"Delete\">×</button><button class=\"tileedit\" data-i=\"{index}\" title=\"Edit\">✎</button></div>",
+            url = html_escape(url),
+            label = html_escape(&label),
+            host = html_escape(&host),
         ));
     }
     if tiles.is_empty() {
         tiles.push_str("<span class=\"hint\">Bookmarks appear here (Ctrl+Shift+O)</span>");
     }
+    tiles.push_str(
+        "<button class=\"tile add\" id=\"add\" type=\"button\"><span>+</span><i>Add bookmark</i></button>",
+    );
     let recent_json = json_string_array(recent);
+    let bookmarks_json = json_bookmarks(bookmarks);
     NEWTAB_TEMPLATE
         .replace("__ENGINE_NAME__", engine_name)
         .replace("__ENGINE_URL__", engine_url)
@@ -171,7 +174,39 @@ pub fn newtab_html(
             &format!("Search {engine_name} or enter address"),
         )
         .replace("__RECENT__", &recent_json)
+        .replace("__BOOKMARKS__", &bookmarks_json)
         .replace("__TILES__", &tiles)
+}
+
+fn html_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn json_bookmarks(bookmarks: &[(String, String)]) -> String {
+    let mut out = String::from("[");
+    for (index, (url, label)) in bookmarks.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"label\":");
+        out.push_str(&json_string(label));
+        out.push_str(",\"url\":");
+        out.push_str(&json_string(url));
+        out.push('}');
+    }
+    out.push(']');
+    out
 }
 
 const NEWTAB_TEMPLATE: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8">
@@ -186,18 +221,40 @@ border:1px solid #2c3442;background:#1b212c;color:#d7dce4;font-size:15px;outline
 input:focus{border-color:#4c8dff;background:#1e2531;
 box-shadow:0 0 0 3px rgba(76,141,255,.18)}
 #sug{position:absolute;top:calc(100% + 6px);left:0;right:0;background:#1b212c;
-border:1px solid #2c3442;border-radius:10px;overflow:hidden;display:none;z-index:5;
-box-shadow:0 8px 24px rgba(0,0,0,.35)}
+border:1px solid #2c3442;border-radius:10px;overflow:hidden;z-index:5;
+box-shadow:0 8px 24px rgba(0,0,0,.35);opacity:0;visibility:hidden;
+transform:translateY(-4px);pointer-events:none;
+transition:opacity .12s ease,transform .12s ease,visibility .12s}
+#sug.open{opacity:1;visibility:visible;transform:none;pointer-events:auto}
 #sug .s{padding:8px 16px;font-size:14px;color:#c3cbd8;cursor:pointer}
 #sug .s.on,#sug .s:hover{background:#24303f;color:#e8edf5}
 .links{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;
 max-width:640px;width:min(640px,86vw);margin-top:28px}
-a.q{display:flex;flex-direction:column;gap:2px;padding:9px 12px;border-radius:10px;
-background:#1b212c;color:#9fb6d9;text-decoration:none;font-size:13px;
-border:1px solid #2c3442;overflow:hidden}
+.tile{position:relative;display:flex;min-width:0}
+a.q{display:flex;flex:1;min-width:0;flex-direction:column;gap:2px;padding:9px 12px;
+border-radius:10px;background:#1b212c;color:#9fb6d9;text-decoration:none;font-size:13px;
+border:1px solid #2c3442;overflow:hidden;transition:border-color .12s ease}
 a.q:hover{border-color:#4c8dff}
 a.q i{font-style:normal;color:#5d6a7d;font-size:11px;overflow:hidden;
 text-overflow:ellipsis;white-space:nowrap}
+.tiledel,.tileedit{position:absolute;top:5px;width:20px;height:20px;border-radius:6px;
+border:none;background:#24303f;color:#8fa3bd;font-size:12px;cursor:pointer;
+opacity:0;transition:opacity .12s ease,color .12s ease;padding:0;line-height:20px}
+.tiledel{right:5px}.tileedit{right:28px}
+.tile:hover .tiledel,.tile:hover .tileedit{opacity:1}
+.tiledel:hover,.tileedit:hover{color:#e8edf5;background:#33465c}
+button.add{display:flex;flex-direction:column;justify-content:center;gap:2px;
+padding:9px 12px;border-radius:10px;background:#171d27;color:#7f93ad;font-size:13px;
+border:1px dashed #364356;cursor:pointer;text-align:left;font-family:inherit}
+button.add:hover{border-color:#4c8dff;color:#c3d3ea}
+button.add i{font-style:normal;color:#5d6a7d;font-size:11px}
+.form{display:flex;gap:8px;align-items:center;width:min(640px,86vw);margin-top:16px;
+flex-wrap:wrap}
+.form[hidden]{display:none}
+.form input{flex:1;min-width:120px;padding:9px 12px;border-radius:10px;font-size:13px}
+.form button{padding:9px 14px;border-radius:10px;border:1px solid #2c3442;
+background:#1b212c;color:#c3d3ea;font-size:12px;cursor:pointer;font-family:inherit}
+.form button:hover{border-color:#4c8dff}
 .keys{margin-top:44px;color:#5d6a7d;font-size:12px;text-align:center;line-height:1.9}
 .hint{color:#5d6a7d;font-size:13px}
 b{color:#8fa3bd;font-weight:500}
@@ -208,6 +265,12 @@ b{color:#8fa3bd;font-weight:500}
 <div id="sug"></div>
 </div>
 <div class="links">__TILES__</div>
+<form id="bookmark-editor" class="form" hidden>
+<input id="f-label" placeholder="Title" maxlength="200" autocomplete="off">
+<input id="f-url" placeholder="https://example.com" autocomplete="off" spellcheck="false">
+<button type="submit">Save</button>
+<button type="button" id="f-cancel">Cancel</button>
+</form>
 <div class="keys">
 <b>Ctrl+L</b> address &nbsp; <b>Ctrl+T</b> new tab &nbsp; <b>Ctrl+W</b> close
 <br><b>Ctrl+P</b> PDF &nbsp; <b>Ctrl+Shift+S</b> screenshot &nbsp;
@@ -217,10 +280,11 @@ b{color:#8fa3bd;font-weight:500}
 var ENGINE = "__ENGINE_SLUG__";
 var ENGINE_URL = "__ENGINE_URL__";
 var RECENT = __RECENT__;
+var BOOKMARKS = __BOOKMARKS__;
 var input = document.getElementById('q');
 var box = document.getElementById('sug');
 var items = [], active = -1, seq = 0;
-function hide(){ box.style.display = 'none'; items = []; active = -1; }
+function hide(){ items = []; active = -1; box.classList.remove('open'); }
 function render(){
   box.textContent = '';
   for (var i = 0; i < items.length; i++){
@@ -237,7 +301,7 @@ function render(){
       box.appendChild(div);
     })(i);
   }
-  box.style.display = items.length ? 'block' : 'none';
+  box.classList.toggle('open', items.length > 0);
 }
 function recent(){
   var v = input.value.trim().toLowerCase();
@@ -303,7 +367,78 @@ function go(){
   if (/^https?:\/\//i.test(v)) location.href = v;
   else location.href = ENGINE_URL + encodeURIComponent(v);
 }
+var editor = document.getElementById('bookmark-editor');
+var fLabel = document.getElementById('f-label');
+var fUrl = document.getElementById('f-url');
+var editing = -1;
+function sendBookmark(params){
+  return fetch('ioncore://bookmarks?' + params.toString(), {cache: 'no-store'})
+    .catch(function(){});
+}
+function openEditor(index){
+  editing = index;
+  if (index >= 0 && BOOKMARKS[index]){
+    fLabel.value = BOOKMARKS[index].label || '';
+    fUrl.value = BOOKMARKS[index].url || '';
+  } else {
+    fLabel.value = '';
+    fUrl.value = '';
+  }
+  editor.hidden = false;
+  fUrl.focus();
+}
+document.getElementById('add').onclick = function(){ openEditor(-1); };
+document.querySelectorAll('.tileedit').forEach(function(button){
+  button.onclick = function(e){ e.preventDefault(); openEditor(+button.dataset.i); };
+});
+document.querySelectorAll('.tiledel').forEach(function(button){
+  button.onclick = function(e){
+    e.preventDefault();
+    var params = new URLSearchParams();
+    params.set('action', 'delete');
+    params.set('index', button.dataset.i);
+    sendBookmark(params);
+  };
+});
+document.getElementById('f-cancel').onclick = function(){
+  editor.hidden = true;
+  editing = -1;
+};
+editor.onsubmit = function(e){
+  e.preventDefault();
+  var params = new URLSearchParams();
+  params.set('action', editing >= 0 ? 'edit' : 'add');
+  if (editing >= 0) params.set('index', String(editing));
+  params.set('label', fLabel.value.trim());
+  params.set('url', fUrl.value.trim());
+  sendBookmark(params);
+  editor.hidden = true;
+  editing = -1;
+};
 </script></body></html>"#;
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// Serializes strings as a JSON array literal.
 fn json_string_array(items: &[String]) -> String {
@@ -312,21 +447,7 @@ fn json_string_array(items: &[String]) -> String {
         if index > 0 {
             out.push(',');
         }
-        out.push('"');
-        for ch in item.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                control if (control as u32) < 0x20 => {
-                    out.push_str(&format!("\\u{:04x}", control as u32));
-                }
-                other => out.push(other),
-            }
-        }
-        out.push('"');
+        out.push_str(&json_string(item));
     }
     out.push(']');
     out
@@ -443,6 +564,53 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((percent_decode(key), percent_decode(value)))
+        })
+        .collect()
+}
+
+fn normalize_bookmark_url(raw: &str) -> Option<String> {
+    match omnibox::normalize(raw) {
+        Some(omnibox::Target::Url(url)) if url.len() <= 2048 => Some(url),
+        _ => None,
+    }
+}
+
+/// Computes the tab index under a dragged tab whose left edge is `left`.
+fn tab_insert_index(left: f32, width: f32, count: usize) -> usize {
+    if count == 0 || width <= 0.0 {
+        return 0;
+    }
+    let index = ((left - ui::TAB_GAP) / (width + ui::TAB_GAP)).round() as i32;
+    index.clamp(0, count.saturating_sub(1) as i32) as usize
+}
+
+/// Groups a tab after a drag ends. `Some(Some(g))` assigns the group,
+/// `Some(None)` removes it, `None` leaves the group untouched.
+fn resolve_tab_group(
+    current: Option<u64>,
+    drop_group: Option<u64>,
+    y: f32,
+    moved: bool,
+) -> Option<Option<u64>> {
+    if !moved {
+        return None;
+    }
+    if let Some(group) = drop_group {
+        return (current != Some(group)).then_some(Some(group));
+    }
+    if y >= ui::TAB_STRIP_HEIGHT && current.is_some() {
+        return Some(None);
+    }
+    None
+}
+
 /// Extracts the search query from a search-engine URL, if any.
 fn search_query_of(url: &str) -> Option<String> {
     let parsed = Url::parse(url).ok()?;
@@ -480,9 +648,32 @@ fn metric_value(json: &str, name: &str) -> Option<f64> {
     rest[..end].parse::<f64>().ok()
 }
 
-/// Builds the honest per-tab tooltip: JS heap and DOM counters from the
-/// DevTools performance metrics. CEF exposes no per-tab CPU, and the note says
-/// so instead of inventing numbers.
+const PROC_TICKS_PER_SEC: f64 = 100.0;
+const CPU_SAMPLE_INTERVAL: f64 = 0.35;
+
+/// Extracts user+system CPU time in clock ticks from `/proc/<pid>/stat`.
+/// Fields after the comm name (`... )`) start at field 3 (state); utime is
+/// field 14 and stime field 15, i.e. indices 11 and 12 in the remainder.
+fn parse_proc_stat(text: &str) -> Option<u64> {
+    let close = text.rfind(')')?;
+    let rest = text.get(close + 1..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+fn read_proc_ticks(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&text)
+}
+
+/// Builds the per-tab tooltip: JS heap and DOM counters from the DevTools
+/// performance metrics; the CPU line is appended from the renderer process
+/// sample when available.
 fn format_tab_metrics(json: &str, tag: u64, tabs: &Tabs) -> Option<String> {
     let title = tabs.get(tag).map(|tab| tab.display_title().to_owned())?;
     let heap_used = metric_value(json, "JSHeapUsedSize")?;
@@ -491,7 +682,7 @@ fn format_tab_metrics(json: &str, tag: u64, tabs: &Tabs) -> Option<String> {
     let documents = metric_value(json, "Documents").unwrap_or(0.0);
     let mb = |bytes: f64| bytes / (1024.0 * 1024.0);
     Some(format!(
-        "{title}\nJS heap: {:.1} / {:.1} MB\nDOM nodes: {:.0} · documents: {:.0}\nPer-tab CPU is not exposed by CEF",
+        "{title}\nJS heap: {:.1} / {:.1} MB\nDOM nodes: {:.0} · documents: {:.0}",
         mb(heap_used),
         mb(heap_total),
         nodes,
@@ -872,6 +1063,20 @@ pub struct Shell {
     last_click: Option<(Instant, f32, f32)>,
     newtab_list_seq: u64,
     newtab_pending: u8,
+    bookmarks_accept_db: bool,
+    tab_pids: HashMap<u64, i32>,
+    cpu_baseline: HashMap<u64, (u64, Instant)>,
+    cpu_percent: HashMap<u64, f32>,
+    panel_anim_start: Option<Instant>,
+    panel_prev: Panel,
+    closing_panel: Option<Panel>,
+    tab_drag_x: f32,
+    tab_drag_start_x: f32,
+    tab_drag_moved: bool,
+    tab_drop_group: Option<u64>,
+    tab_positions: HashMap<u64, f32>,
+    tab_anim_active: bool,
+    last_tab_anim: Option<Instant>,
 }
 
 impl Shell {
@@ -888,6 +1093,33 @@ impl Shell {
         };
         let atlas = font::bundled().map_err(|error| format!("font atlas: {error}"))?;
         let private = profile.is_private();
+        let loaded = if private {
+            config::LoadedConfig::default()
+        } else {
+            config::load()
+        };
+        let config_existed = loaded.existed;
+        let search_engine = if SEARCH_ENGINES.is_empty() {
+            0
+        } else {
+            loaded.config.search_engine % SEARCH_ENGINES.len()
+        };
+        let ai_status = [
+            loaded.config.ai_endpoint.clone(),
+            loaded.config.ai_model.clone(),
+            loaded.config.ai_key.clone(),
+        ];
+        let bookmark_rows: Vec<SearchHit> = loaded
+            .config
+            .bookmarks
+            .iter()
+            .map(|(url, label)| SearchHit {
+                id: 0,
+                url: url.clone(),
+                title: label.clone(),
+                score: 0.0,
+            })
+            .collect();
         let storage = StorageService::spawn(profile)?;
         if private {
             super::filter::replace_allow(Vec::new());
@@ -895,7 +1127,28 @@ impl Shell {
             storage.load_filter_allow();
             storage.load_session_flag();
             storage.set_session_flag(true);
-            storage.load_ai_settings();
+            if config_existed {
+                // The config file is the source of truth; mirror it into the
+                // legacy SQLite tables used by AI requests and search.
+                for (key, value) in [
+                    ("endpoint", ai_status[0].as_ref()),
+                    ("model", ai_status[1].as_ref()),
+                    ("key", ai_status[2].as_ref()),
+                ] {
+                    storage.save_ai_setting(key.to_owned(), value.cloned());
+                }
+                if !bookmark_rows.is_empty() {
+                    let items = bookmark_rows
+                        .iter()
+                        .map(|row| (row.url.clone(), row.title.clone()))
+                        .collect();
+                    storage.import_bookmarks(u64::MAX, items);
+                }
+            } else {
+                // First run with no config file: import existing SQLite state
+                // and persist it to the config on the first response.
+                storage.load_ai_settings();
+            }
         }
         let clipboard = ClipboardService::spawn();
         let mut tabs = Tabs::new();
@@ -961,7 +1214,7 @@ impl Shell {
             zoom_level: 0.0,
             zoom_seq: 0,
             history_rows: Vec::new(),
-            bookmark_rows: Vec::new(),
+            bookmark_rows,
             list_seq: 0,
             closed_tabs: Vec::new(),
             tab_drag: None,
@@ -976,8 +1229,8 @@ impl Shell {
             present_times: VecDeque::new(),
             present_gap_ms: 0.0,
             bookmark_seq: 0,
-            search_engine: 0,
-            ai_status: [None, None, None],
+            search_engine,
+            ai_status,
             settings_edit: None,
             tab_selection: Vec::new(),
             tab_groups: HashMap::new(),
@@ -992,7 +1245,207 @@ impl Shell {
             last_click: None,
             newtab_list_seq: 0,
             newtab_pending: 0,
+            bookmarks_accept_db: !config_existed,
+            tab_pids: HashMap::new(),
+            cpu_baseline: HashMap::new(),
+            cpu_percent: HashMap::new(),
+            panel_anim_start: None,
+            panel_prev: Panel::None,
+            closing_panel: None,
+            tab_drag_x: 0.0,
+            tab_drag_start_x: 0.0,
+            tab_drag_moved: false,
+            tab_drop_group: None,
+            tab_positions: HashMap::new(),
+            tab_anim_active: false,
+            last_tab_anim: None,
         })
+    }
+
+    fn sync_panel_transition(&mut self) {
+        if self.panel == self.panel_prev {
+            return;
+        }
+        if self.panel != Panel::None {
+            self.closing_panel = None;
+        } else {
+            self.closing_panel = (self.panel_prev != Panel::None).then_some(self.panel_prev);
+        }
+        self.panel_prev = self.panel;
+        self.panel_anim_start = Some(Instant::now());
+        self.ui_dirty = true;
+    }
+
+    fn displayed_group_chips(&self) -> Vec<(u64, usize)> {
+        let mut group_chips: Vec<(u64, usize)> = Vec::new();
+        if !self.tab_selection.is_empty() {
+            return group_chips;
+        }
+        let mut seen: Vec<u64> = Vec::new();
+        for tab in self.tabs.iter() {
+            let Some(group) = self.tab_groups.get(&tab.id) else {
+                continue;
+            };
+            if seen.contains(group) {
+                continue;
+            }
+            seen.push(*group);
+            let count = self.tab_groups.values().filter(|g| **g == *group).count();
+            group_chips.push((*group, count));
+            if group_chips.len() == 2 {
+                break;
+            }
+        }
+        group_chips
+    }
+
+    fn group_chip_at(&self, x: f32, y: f32) -> Option<u64> {
+        self.displayed_group_chips()
+            .iter()
+            .enumerate()
+            .find_map(|(index, (group, _))| {
+                ui::group_chip_rect(self.width, index)
+                    .contains(x, y)
+                    .then_some(*group)
+            })
+    }
+
+    /// Eases every tab toward its layout slot (or toward the cursor while it
+    /// is being dragged), returning true while any tab is still moving.
+    fn animate_tabs(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_tab_anim
+            .map_or(0.016, |at| now.duration_since(at).as_secs_f32().min(0.05));
+        self.last_tab_anim = Some(now);
+        let count = self.tabs.len();
+        if count == 0 {
+            self.tab_positions.clear();
+            return;
+        }
+        let width = ui::tab_width(self.width, count);
+        let factor = 1.0 - (-dt * 26.0).exp();
+        let mut seen = Vec::with_capacity(count);
+        let mut moving = false;
+        let max_x = (self.width - width).max(0.0);
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let base = ui::tab_rect(self.width, index, count).x;
+            let dragging = self.tab_drag == Some(tab.id) && self.tab_drag_moved;
+            let target = if dragging
+                && self.tab_drop_group.is_none()
+                && self.cursor.1 < ui::TAB_STRIP_HEIGHT
+            {
+                (self.cursor.0 - self.tab_drag_x).clamp(0.0, max_x)
+            } else {
+                base
+            };
+            let current = self.tab_positions.get(&tab.id).copied().unwrap_or(base);
+            // The dragged tab follows the cursor directly; other tabs ease to
+            // make room for it.
+            let next = if dragging && self.tab_drop_group.is_none() {
+                target
+            } else {
+                let step = current + (target - current) * factor;
+                if (target - step).abs() < 0.25 {
+                    target
+                } else {
+                    step
+                }
+            };
+            seen.push(tab.id);
+            self.tab_positions.insert(tab.id, next);
+            if (next - base).abs() > 0.01 || (next - target).abs() > 0.01 {
+                moving = true;
+            }
+        }
+        self.tab_positions.retain(|id, _| seen.contains(id));
+        if moving || self.tab_anim_active {
+            self.tab_anim_active = moving;
+            self.ui_dirty = true;
+        }
+    }
+
+    fn tooltip_text(&mut self, tag: u64) -> String {
+        let title = self
+            .tabs
+            .get(tag)
+            .map(|tab| tab.display_title().to_owned())
+            .unwrap_or_else(|| "Tab".to_owned());
+        let mut text = self
+            .metrics_cache
+            .get(&tag)
+            .cloned()
+            .unwrap_or_else(|| format!("{title}\nMeasuring..."));
+        self.refresh_cpu_sample(tag, false);
+        let pid = self.tab_pids.get(&tag).copied();
+        let cpu = self.cpu_percent.get(&tag).copied();
+        let line = match (pid, cpu) {
+            (Some(pid), Some(percent)) => format!("CPU: {percent:.1}% · pid {pid}"),
+            (Some(pid), None) => format!("CPU: measuring… · pid {pid}"),
+            (None, _) => "CPU: unavailable (JS metrics only)".to_owned(),
+        };
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text
+    }
+
+    /// Samples `/proc/<pid>/stat` for the renderer process. The first call
+    /// records a baseline; subsequent calls after the sample interval compute
+    /// the CPU percentage from the jiffy delta. Returns true when the percent
+    /// value was updated.
+    fn refresh_cpu_sample(&mut self, tag: u64, force_base: bool) -> bool {
+        let Some(pid) = self.tab_pids.get(&tag).copied() else {
+            self.cpu_baseline.remove(&tag);
+            return false;
+        };
+        let Some(jiffies) = read_proc_ticks(pid) else {
+            self.cpu_baseline.remove(&tag);
+            return false;
+        };
+        let now = Instant::now();
+        match self.cpu_baseline.get(&tag).copied() {
+            Some((base, at)) if !force_base => {
+                let elapsed = now.duration_since(at).as_secs_f64();
+                if elapsed < CPU_SAMPLE_INTERVAL {
+                    return false;
+                }
+                let delta = jiffies.saturating_sub(base) as f64;
+                let percent = (delta / (PROC_TICKS_PER_SEC * elapsed) * 100.0) as f32;
+                self.cpu_percent
+                    .insert(tag, percent.clamp(0.0, 100.0 * 64.0));
+                self.cpu_baseline.insert(tag, (jiffies, now));
+                true
+            }
+            _ => {
+                self.cpu_baseline.insert(tag, (jiffies, now));
+                false
+            }
+        }
+    }
+
+    fn config_snapshot(&self) -> config::Config {
+        config::Config {
+            search_engine: self.search_engine,
+            ai_endpoint: self.ai_status[0].clone(),
+            ai_model: self.ai_status[1].clone(),
+            ai_key: self.ai_status[2].clone(),
+            bookmarks: self
+                .bookmark_rows
+                .iter()
+                .map(|row| (row.url.clone(), row.title.clone()))
+                .collect(),
+        }
+    }
+
+    fn save_config(&self) {
+        if self.storage.is_private() {
+            return;
+        }
+        if let Err(error) = config::save(&self.config_snapshot()) {
+            tracing::warn!(%error, "config save failed");
+        }
     }
 
     pub fn is_private(&self) -> bool {
@@ -1042,7 +1495,49 @@ impl Shell {
                 Err(TrySendError::Disconnected(_)) => return,
             }
         }
+        let now = Instant::now();
+        let mut draw_panel = self.panel;
+        let mut panel_progress = 1.0f32;
+        if self.panel != Panel::None {
+            if let Some(start) = self.panel_anim_start {
+                let t = now.duration_since(start).as_secs_f32() / PANEL_ANIM_SECS;
+                if t < 1.0 {
+                    let t = t.clamp(0.0, 1.0);
+                    panel_progress = 1.0 - (1.0 - t) * (1.0 - t);
+                    self.ui_dirty = true;
+                } else {
+                    self.panel_anim_start = None;
+                }
+            }
+        } else if let Some(closing) = self.closing_panel {
+            if let Some(start) = self.panel_anim_start {
+                let t = now.duration_since(start).as_secs_f32() / PANEL_ANIM_SECS;
+                if t < 1.0 {
+                    let remaining = (1.0 - t).clamp(0.0, 1.0);
+                    draw_panel = closing;
+                    panel_progress = remaining * remaining;
+                    self.ui_dirty = true;
+                } else {
+                    self.closing_panel = None;
+                    self.panel_anim_start = None;
+                }
+            } else {
+                self.closing_panel = None;
+            }
+        }
         if self.ui_dirty {
+            let tab_offsets: Vec<(u64, f32)> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tab)| {
+                    let base = ui::tab_rect(self.width, index, self.tabs.len()).x;
+                    let position = self.tab_positions.get(&tab.id).copied().unwrap_or(base);
+                    ((position - base).abs() > 0.01).then_some((tab.id, position - base))
+                })
+                .collect();
+            let dragged_tab = self.tab_drag;
+            let tab_drop_group = self.tab_drop_group;
             let editing = self
                 .editor
                 .as_ref()
@@ -1067,7 +1562,7 @@ impl Shell {
                 editing,
                 hints: &self.hints,
                 selected_hint: self.selected_hint,
-                panel: self.panel,
+                panel: draw_panel,
                 downloads: &self.downloads,
                 active_rule: self.active_rule.as_ref(),
                 host: host.as_deref(),
@@ -1157,6 +1652,10 @@ impl Shell {
                 tab_groups: &tab_groups,
                 tab_tooltip: self.tab_tooltip.as_deref(),
                 cursor: self.cursor,
+                tab_offsets: &tab_offsets,
+                dragged_tab,
+                tab_drop_group,
+                panel_progress,
             };
             let scene = Arc::new(ui::build(self.width, self.height, &self.atlas, &state));
             if sender.try_send(Command::Ui(Some(scene))).is_ok() {
@@ -1535,8 +2034,12 @@ impl Shell {
     }
 
     fn cycle_search_engine(&mut self) {
+        if SEARCH_ENGINES.is_empty() {
+            return;
+        }
         self.search_engine = (self.search_engine + 1) % SEARCH_ENGINES.len();
         let (name, _) = SEARCH_ENGINES[self.search_engine];
+        self.save_config();
         self.set_status(format!("Search engine: {name}"));
         self.refresh_newtabs();
     }
@@ -1582,13 +2085,19 @@ impl Shell {
                 let cleared = value.is_empty();
                 if !self
                     .storage
-                    .save_ai_setting(key.to_owned(), (!cleared).then_some(value))
+                    .save_ai_setting(key.to_owned(), (!cleared).then_some(value.clone()))
                 {
                     self.set_status("AI setting could not be saved");
-                } else if cleared {
-                    self.set_status(format!("AI {key} removed"));
                 } else {
-                    self.set_status(format!("AI {key} saved"));
+                    if let Some(slot) = self.ai_status.get_mut(field as usize) {
+                        *slot = (!cleared).then_some(value);
+                    }
+                    self.save_config();
+                    if cleared {
+                        self.set_status(format!("AI {key} removed"));
+                    } else {
+                        self.set_status(format!("AI {key} saved"));
+                    }
                 }
                 self.ui_dirty = true;
             }
@@ -1624,6 +2133,8 @@ impl Shell {
     }
 
     fn apply_ai_status(&mut self, rows: &[(String, String)]) {
+        let previous = self.ai_status.clone();
+        self.ai_status = [None, None, None];
         for (key, value) in rows {
             match key.as_str() {
                 "endpoint" => self.ai_status[0] = Some(value.clone()),
@@ -1631,6 +2142,9 @@ impl Shell {
                 "key" => self.ai_status[2] = Some(value.clone()),
                 _ => {}
             }
+        }
+        if self.ai_status != previous {
+            self.save_config();
         }
         self.ui_dirty = true;
     }
@@ -2256,17 +2770,14 @@ impl Shell {
         match (hover, self.tab_hover) {
             (Some(tag), Some((current, at))) if current == tag => {
                 if self.tab_tooltip.is_none() && at.elapsed() >= Duration::from_secs(5) {
-                    let title = self
-                        .tabs
-                        .get(tag)
-                        .map(|tab| tab.display_title().to_owned())
-                        .unwrap_or_else(|| "Tab".to_owned());
-                    self.tab_tooltip = Some(
-                        self.metrics_cache
-                            .get(&tag)
-                            .cloned()
-                            .unwrap_or_else(|| format!("{title}\nMeasuring...")),
-                    );
+                    if !self.tab_pids.contains_key(&tag)
+                        && self.created.contains(&tag)
+                        && !self.closing.contains(&tag)
+                    {
+                        cef::request_pid(tag);
+                    }
+                    self.refresh_cpu_sample(tag, false);
+                    self.tab_tooltip = Some(self.tooltip_text(tag));
                     if self.created.contains(&tag)
                         && !self.closing.contains(&tag)
                         && self.metrics_pending.insert(tag)
@@ -2282,6 +2793,12 @@ impl Shell {
             (Some(tag), _) => {
                 self.tab_hover = Some((tag, Instant::now()));
                 self.metrics_pending.remove(&tag);
+                if self.created.contains(&tag) && !self.closing.contains(&tag) {
+                    if !self.tab_pids.contains_key(&tag) {
+                        cef::request_pid(tag);
+                    }
+                    self.refresh_cpu_sample(tag, true);
+                }
                 if self.tab_tooltip.take().is_some() {
                     self.ui_dirty = true;
                 }
@@ -2421,6 +2938,78 @@ impl Shell {
             if self.newtab_pending == 0 {
                 self.refresh_newtabs();
             }
+        }
+    }
+
+    /// Applies a bookmark CRUD command requested by the new tab page through
+    /// `ioncore://bookmarks?action=...`.
+    fn on_newtab_command(&mut self, query: &str) {
+        let pairs = parse_query_pairs(query);
+        let field = |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        let action = field("action").unwrap_or_default();
+        if action == "add" || action == "edit" {
+            let Some(url) = field("url").and_then(normalize_bookmark_url) else {
+                self.set_status("Bookmark URL must be http(s)");
+                return;
+            };
+            let label = field("label").map(str::trim).unwrap_or_default();
+            let label: String = if label.is_empty() {
+                url_host(&url).unwrap_or_else(|| url.clone())
+            } else {
+                label.chars().take(200).collect()
+            };
+            if action == "add" {
+                if self.bookmark_rows.len() >= config::MAX_BOOKMARKS {
+                    self.set_status("Bookmark limit reached");
+                    return;
+                }
+                if let Some(row) = self.bookmark_rows.iter_mut().find(|row| row.url == url) {
+                    row.title = label.clone();
+                } else {
+                    self.bookmark_rows.push(SearchHit {
+                        id: 0,
+                        url: url.clone(),
+                        title: label.clone(),
+                        score: 0.0,
+                    });
+                }
+                self.storage.import_bookmarks(u64::MAX, vec![(url, label)]);
+                self.save_config();
+                self.refresh_newtabs();
+            } else {
+                let Some(index) = field("index").and_then(|value| value.parse::<usize>().ok())
+                else {
+                    return;
+                };
+                let Some(row) = self.bookmark_rows.get_mut(index) else {
+                    return;
+                };
+                let previous_url = row.url.clone();
+                row.url = url.clone();
+                row.title = label.clone();
+                if previous_url != url {
+                    self.storage.delete_bookmark(previous_url);
+                }
+                self.storage.import_bookmarks(u64::MAX, vec![(url, label)]);
+                self.save_config();
+                self.refresh_newtabs();
+            }
+        } else if action == "delete" {
+            let Some(index) = field("index").and_then(|value| value.parse::<usize>().ok()) else {
+                return;
+            };
+            if index >= self.bookmark_rows.len() {
+                return;
+            }
+            let removed = self.bookmark_rows.remove(index);
+            self.storage.delete_bookmark(removed.url);
+            self.save_config();
+            self.refresh_newtabs();
         }
     }
 
@@ -3414,24 +4003,7 @@ impl Shell {
         {
             return hit;
         }
-        let mut group_chips: Vec<(u64, usize)> = Vec::new();
-        if self.tab_selection.is_empty() {
-            let mut seen: Vec<u64> = Vec::new();
-            for tab in self.tabs.iter() {
-                let Some(group) = self.tab_groups.get(&tab.id) else {
-                    continue;
-                };
-                if seen.contains(group) {
-                    continue;
-                }
-                seen.push(*group);
-                let count = self.tab_groups.values().filter(|g| **g == *group).count();
-                group_chips.push((*group, count));
-                if group_chips.len() == 2 {
-                    break;
-                }
-            }
-        }
+        let group_chips = self.displayed_group_chips();
         let zone = ui::ChromeZone {
             selection_count: self.tab_selection.len(),
             group_chips: &group_chips,
@@ -3460,14 +4032,25 @@ impl Shell {
     pub fn cursor_moved(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
         if let Some(tag) = self.tab_drag {
-            let count = self.tabs.len();
-            let width = ui::tab_width(self.width, count);
-            if width > 0.0 {
-                let index = (((x - ui::TAB_GAP) / (width + ui::TAB_GAP)).floor() as i32)
-                    .clamp(0, count.saturating_sub(1) as i32) as usize;
-                if self.tabs.move_to(tag, index).is_some() {
+            if !self.tab_drag_moved && (x - self.tab_drag_start_x).abs() >= 4.0 {
+                self.tab_drag_moved = true;
+            }
+            if self.tab_drag_moved {
+                self.tab_drop_group = self.group_chip_at(x, y);
+                if self.tab_drop_group.is_some() {
                     self.ui_dirty = true;
+                    return;
                 }
+                let count = self.tabs.len();
+                let width = ui::tab_width(self.width, count);
+                if width > 0.0 && y < ui::TAB_STRIP_HEIGHT {
+                    let index = tab_insert_index(x - self.tab_drag_x, width, count);
+                    let current = self.tabs.iter().position(|tab| tab.id == tag);
+                    if current != Some(index) && self.tabs.move_to(tag, index).is_some() {
+                        self.ui_dirty = true;
+                    }
+                }
+                self.ui_dirty = true;
             }
             return;
         }
@@ -3511,7 +4094,28 @@ impl Shell {
         let (x, y) = self.cursor;
         let hit = self.hit_at(x, y);
         if state == ElementState::Released && button == MouseButton::Left {
-            self.tab_drag = None;
+            if let Some(tag) = self.tab_drag.take()
+                && let Some(change) = resolve_tab_group(
+                    self.tab_groups.get(&tag).copied(),
+                    self.tab_drop_group,
+                    y,
+                    self.tab_drag_moved,
+                )
+            {
+                match change {
+                    Some(group) => {
+                        self.tab_groups.insert(tag, group);
+                        self.set_status("Tab moved to group");
+                    }
+                    None => {
+                        self.tab_groups.remove(&tag);
+                        self.set_status("Tab removed from group");
+                    }
+                }
+                self.ui_dirty = true;
+            }
+            self.tab_drop_group = None;
+            self.tab_drag_moved = false;
             self.left_down = false;
             self.text_drag = None;
         }
@@ -3530,6 +4134,14 @@ impl Shell {
                 match hit {
                     Hit::Tab(tag) => {
                         self.tab_drag = Some(tag);
+                        self.tab_drag_moved = false;
+                        self.tab_drag_start_x = x;
+                        self.tab_drop_group = None;
+                        let index = self.tabs.iter().position(|tab| tab.id == tag);
+                        self.tab_drag_x = index.map_or(0.0, |index| {
+                            let rect = ui::tab_rect(self.width, index, self.tabs.len());
+                            (x - rect.x).clamp(0.0, rect.width)
+                        });
                         self.clear_tab_selection();
                         return self.activate_tab(tag);
                     }
@@ -3829,11 +4441,40 @@ impl Shell {
                     result,
                 } => match result {
                     Ok(()) => {
+                        let mut added = None;
                         if let Some(tab) = self.tabs.get_mut(tab)
                             && tab.page_id == Some(page_id)
                         {
                             tab.bookmarked = true;
+                            let label = if tab.title.trim().is_empty() {
+                                tab.url.clone()
+                            } else {
+                                tab.title.clone()
+                            };
+                            added = Some((tab.url.clone(), label));
                             self.ui_dirty = true;
+                        }
+                        if let Some((url, title)) = added
+                            && history_eligible(&url)
+                        {
+                            if let Some(row) =
+                                self.bookmark_rows.iter_mut().find(|row| row.url == url)
+                            {
+                                row.title = title;
+                            } else {
+                                self.bookmark_rows.insert(
+                                    0,
+                                    SearchHit {
+                                        id: page_id,
+                                        url,
+                                        title,
+                                        score: 0.0,
+                                    },
+                                );
+                                self.bookmark_rows.truncate(config::MAX_BOOKMARKS);
+                            }
+                            self.save_config();
+                            self.refresh_newtabs();
                         }
                     }
                     Err(error) => tracing::warn!(%error, "bookmark failed"),
@@ -4039,8 +4680,14 @@ impl Shell {
                 StorageEvent::BookmarksListed { seq, result } => {
                     if seq == self.list_seq
                         && let Ok(rows) = result
+                        && self.bookmarks_accept_db
                     {
+                        self.bookmarks_accept_db = false;
                         self.bookmark_rows = rows;
+                        self.save_config();
+                        if self.newtab_pending == 0 {
+                            self.refresh_newtabs();
+                        }
                         self.ui_dirty = true;
                     }
                     self.settle_newtab_list(seq, 0b10);
@@ -4113,9 +4760,9 @@ impl Shell {
                         match result {
                             Ok(count) => {
                                 self.set_status(format!("Imported {count} bookmarks"));
-                                if self.panel == Panel::Bookmarks {
-                                    self.refresh_lists();
-                                }
+                                self.bookmarks_accept_db = true;
+                                self.list_seq = self.list_seq.wrapping_add(1);
+                                self.storage.list_bookmarks(self.list_seq, 200);
                             }
                             Err(error) => {
                                 self.set_status(format!("Import failed: {error}"));
@@ -4123,6 +4770,10 @@ impl Shell {
                         }
                     }
                 }
+                StorageEvent::BookmarkDeleted { url: _, result } => match result {
+                    Ok(_) => {}
+                    Err(error) => self.set_status(format!("Bookmark delete failed: {error}")),
+                },
                 StorageEvent::HistoryCleared { result } => match result {
                     Ok(count) => {
                         self.set_status(format!("History cleared ({count} pages)"));
@@ -4196,6 +4847,7 @@ impl Shell {
                 cef::set_active(active);
             }
         }
+        cef::request_pid(tag);
         if let Some(initial_url) = initial_url
             && let Some(tab) = self.tabs.get(tag)
             && tab.url != initial_url
@@ -4308,8 +4960,22 @@ impl Shell {
             .is_some_and(|(hover, _)| hover == tag && self.tab_tooltip.is_some());
         self.metrics_cache.insert(tag, metrics);
         if shown {
-            self.tab_tooltip = self.metrics_cache.get(&tag).cloned();
+            self.tab_tooltip = Some(self.tooltip_text(tag));
             self.ui_dirty = true;
+        }
+    }
+
+    fn on_tab_pid(&mut self, tag: u64, pid: i32) {
+        if pid <= 0 || self.tabs.get(tag).is_none() {
+            return;
+        }
+        self.tab_pids.insert(tag, pid);
+        if self.tab_hover.is_some_and(|(hover, _)| hover == tag) {
+            self.refresh_cpu_sample(tag, true);
+            if self.tab_tooltip.is_some() {
+                self.tab_tooltip = Some(self.tooltip_text(tag));
+                self.ui_dirty = true;
+            }
         }
     }
 
@@ -4333,6 +4999,10 @@ impl Shell {
         self.tab_groups.remove(&tag);
         self.metrics_cache.remove(&tag);
         self.metrics_pending.remove(&tag);
+        self.tab_pids.remove(&tag);
+        self.cpu_baseline.remove(&tag);
+        self.cpu_percent.remove(&tag);
+        self.tab_positions.remove(&tag);
         if self.tab_hover.is_some_and(|(hover, _)| hover == tag) {
             self.tab_hover = None;
             self.tab_tooltip = None;
@@ -4572,6 +5242,8 @@ impl Shell {
                 BridgeEvent::TabMetrics { tag, seq, data } => {
                     self.on_tab_metrics(tag, seq, &data);
                 }
+                BridgeEvent::TabPid { tag, pid } => self.on_tab_pid(tag, pid),
+                BridgeEvent::NewtabCommand { query } => self.on_newtab_command(&query),
                 BridgeEvent::RequestBlocked { tag } => {
                     if let Some(tab) = self.tabs.get_mut(tag) {
                         tab.blocked = tab.blocked.saturating_add(1);
@@ -4660,6 +5332,15 @@ impl Shell {
 
     pub fn after_cef_work(&mut self) {
         cef::poll();
+        self.sync_panel_transition();
+        self.animate_tabs();
+        if let Some((tag, _)) = self.tab_hover
+            && self.tab_tooltip.is_some()
+            && self.refresh_cpu_sample(tag, false)
+        {
+            self.tab_tooltip = Some(self.tooltip_text(tag));
+            self.ui_dirty = true;
+        }
         self.request_frame_check();
         self.restore_session();
         let fingerprint = session_fingerprint(&self.tabs);
@@ -4945,6 +5626,103 @@ mod newtab_tests {
         assert!(encoded.starts_with("%3C%21DOCTYPE"));
         // Spaces become %20 so the data URL stays a single token.
         assert!(!encoded.contains("html%3E%3C") || encoded.contains("%3C"));
+    }
+
+    #[test]
+    fn newtab_html_exposes_bookmark_crud_and_escapes_data() {
+        let rows = vec![
+            (
+                "https://a.test/?x=1&y=2".to_string(),
+                "<b>Title</b>".to_string(),
+            ),
+            (
+                "https://b.test/\"onmouseover=\"x".to_string(),
+                "Second".to_string(),
+            ),
+        ];
+        let html = newtab_html(0, &rows, &[]);
+        assert!(html.contains("id=\"bookmark-editor\""));
+        assert!(html.contains("ioncore://bookmarks?"));
+        assert!(html.contains("class=\"tile add\""));
+        assert!(html.contains("class=\"tileedit\" data-i=\"0\""));
+        assert!(html.contains("class=\"tiledel\" data-i=\"1\""));
+        assert!(html.contains("&lt;b&gt;Title&lt;/b&gt;"));
+        assert!(html.contains("\"label\":\"\\u003cb\\u003eTitle"));
+        assert!(!html.contains("<b>Title</b>"));
+        assert!(html.contains("https://b.test/&quot;onmouseover=&quot;x"));
+        assert_eq!(html.matches("class=\"tile add\"").count(), 1);
+    }
+
+    #[test]
+    fn newtab_query_and_bookmark_url_are_validated() {
+        let pairs = parse_query_pairs(
+            "action=edit&index=2&label=My+site&url=https%3A%2F%2Fa.test%2F%3Fq%3D1%26b%3D2",
+        );
+        assert_eq!(
+            pairs,
+            vec![
+                ("action".to_string(), "edit".to_string()),
+                ("index".to_string(), "2".to_string()),
+                ("label".to_string(), "My site".to_string()),
+                ("url".to_string(), "https://a.test/?q=1&b=2".to_string()),
+            ]
+        );
+        assert_eq!(
+            normalize_bookmark_url("example.com/path"),
+            Some("https://example.com/path".to_string())
+        );
+        assert_eq!(
+            normalize_bookmark_url("https://example.com/"),
+            Some("https://example.com/".to_string())
+        );
+        assert_eq!(normalize_bookmark_url("just words"), None);
+        assert_eq!(normalize_bookmark_url("javascript:alert(1)"), None);
+        assert_eq!(normalize_bookmark_url("file:///etc/passwd"), None);
+    }
+
+    #[test]
+    fn proc_stat_parses_utime_and_stime_after_comm() {
+        let text = "1234 (weird ) name) S 1 1 1 1 0 0 0 0 0 0 120 35 0 0\n";
+        assert_eq!(parse_proc_stat(text), Some(155));
+        assert_eq!(parse_proc_stat("1234 (no close"), None);
+        assert_eq!(parse_proc_stat("1234 (short) S 1 2 3"), None);
+        assert_eq!(parse_proc_stat("1234 (x) S 1 1 1 1 0 0 0 0 0 0 a b"), None);
+    }
+
+    #[test]
+    fn tooltip_metrics_report_memory_and_dom_without_stale_cpu_claim() {
+        let mut tabs = Tabs::new();
+        let tag = tabs.open("https://example.test/");
+        let json = r#"{"result":{"metrics":[{"name":"Documents","value":2},{"name":"JSHeapUsedSize","value":2097152},{"name":"JSHeapTotalSize","value":4194304},{"name":"Nodes","value":42}]}}"#;
+        let text = format_tab_metrics(json, tag, &tabs).unwrap_or_default();
+        assert!(text.contains("New tab"));
+        assert!(text.contains("JS heap: 2.0 / 4.0 MB"));
+        assert!(text.contains("DOM nodes: 42"));
+        assert!(!text.contains("not exposed"));
+        assert_eq!(format_tab_metrics("{}", tag, &tabs), None);
+    }
+
+    #[test]
+    fn drag_reorder_and_group_drop_rules() {
+        // Slot left edges are GAP + index * (width + GAP).
+        let width = 100.0;
+        assert_eq!(tab_insert_index(ui::TAB_GAP, width, 4), 0);
+        assert_eq!(tab_insert_index(ui::TAB_GAP + 104.0, width, 4), 1);
+        assert_eq!(tab_insert_index(ui::TAB_GAP + 312.0, width, 4), 3);
+        assert_eq!(tab_insert_index(-50.0, width, 4), 0);
+        assert_eq!(tab_insert_index(9999.0, width, 4), 3);
+        assert_eq!(tab_insert_index(0.0, width, 0), 0);
+
+        assert_eq!(resolve_tab_group(None, Some(3), 10.0, true), Some(Some(3)));
+        assert_eq!(resolve_tab_group(Some(3), Some(3), 10.0, true), None);
+        assert_eq!(
+            resolve_tab_group(Some(3), Some(4), 10.0, true),
+            Some(Some(4))
+        );
+        assert_eq!(resolve_tab_group(Some(3), None, 40.0, true), Some(None));
+        assert_eq!(resolve_tab_group(Some(3), None, 10.0, true), None);
+        assert_eq!(resolve_tab_group(Some(3), None, 40.0, false), None);
+        assert_eq!(resolve_tab_group(None, None, 40.0, true), None);
     }
 
     #[test]

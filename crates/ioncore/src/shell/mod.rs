@@ -1,6 +1,7 @@
 pub mod ai;
 #[cfg(all(feature = "cef-shell", target_os = "linux", target_arch = "x86_64"))]
 pub mod clipboard;
+pub mod config;
 pub mod embed;
 pub mod filter;
 pub mod font;

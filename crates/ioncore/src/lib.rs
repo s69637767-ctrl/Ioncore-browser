@@ -56,6 +56,9 @@ impl Profile {
         };
         let storage = match data_directory.as_ref() {
             Some(directory) => {
+                if let Err(error) = shell::config::ensure_directory() {
+                    tracing::warn!(%error, "config directory not created");
+                }
                 Some(Storage::open(directory.join("history.db"), EMBEDDING_DIMENSIONS).await?)
             }
             None => None,
@@ -260,6 +263,10 @@ impl Profile {
 
     pub async fn import_bookmark(&self, url: String, label: String, at: i64) -> StorageResult<()> {
         self.history()?.import_bookmark(url, label, at).await
+    }
+
+    pub async fn remove_bookmark(&self, url: String) -> StorageResult<bool> {
+        self.history()?.remove_bookmark(url).await
     }
 
     pub async fn close(self) -> StorageResult<()> {

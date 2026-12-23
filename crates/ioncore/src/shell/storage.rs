@@ -104,6 +104,10 @@ pub enum StorageEvent {
         seq: u64,
         result: Result<usize, String>,
     },
+    BookmarkDeleted {
+        url: String,
+        result: Result<bool, String>,
+    },
     AiSettingsLoaded {
         result: Result<Vec<(String, String)>, String>,
     },
@@ -203,6 +207,9 @@ enum Request {
     ImportBookmarks {
         seq: u64,
         items: Vec<(String, String)>,
+    },
+    DeleteBookmark {
+        url: String,
     },
     LoadAiSettings,
     SaveAiSetting {
@@ -405,6 +412,13 @@ impl StorageService {
             return false;
         }
         self.send(Request::ImportBookmarks { seq, items })
+    }
+
+    pub fn delete_bookmark(&self, url: String) -> bool {
+        if self.private {
+            return false;
+        }
+        self.send(Request::DeleteBookmark { url })
     }
 
     pub fn load_ai_settings(&self) -> bool {
@@ -868,6 +882,16 @@ fn run(
                     None => Err("storage is closing".into()),
                 };
                 let _ = events.try_send(StorageEvent::BookmarksImported { seq, result });
+            }
+            Request::DeleteBookmark { url } => {
+                let result = match profile.as_ref() {
+                    Some(profile) if !profile.is_private() => runtime
+                        .block_on(profile.remove_bookmark(url.clone()))
+                        .map_err(error_text),
+                    Some(_) => Err("bookmarks disabled in private mode".into()),
+                    None => Err("storage is closing".into()),
+                };
+                let _ = events.try_send(StorageEvent::BookmarkDeleted { url, result });
             }
             Request::LoadAiSettings => {
                 let result = match profile.as_ref() {

@@ -42,6 +42,8 @@ type OnResult = extern "C" fn(u64, c_int);
 type OnPageText = extern "C" fn(u64, *const c_char);
 type OnStatus = extern "C" fn(u64, *const c_char);
 type OnCpuPaint = extern "C" fn(u64, *const u8, c_int, c_int);
+type OnTabPid = extern "C" fn(u64, c_int);
+type OnNewtabCommand = extern "C" fn(*const c_char);
 
 #[repr(C)]
 struct Callbacks {
@@ -72,6 +74,8 @@ struct Callbacks {
     on_page_text: OnPageText,
     on_status: OnStatus,
     on_tab_metrics: OnTabMetrics,
+    on_tab_pid: OnTabPid,
+    on_newtab_command: OnNewtabCommand,
 }
 
 unsafe extern "C" {
@@ -136,6 +140,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn ioncore_cef_devtools_open(tag: u64) -> c_int;
     fn ioncore_cef_tab_metrics(tag: u64, seq: u64) -> c_int;
+    fn ioncore_cef_request_pid(tag: u64) -> c_int;
     fn ioncore_cef_find(
         tag: u64,
         text: *const c_char,
@@ -269,6 +274,13 @@ pub enum BridgeEvent {
         tag: u64,
         text: String,
     },
+    TabPid {
+        tag: u64,
+        pid: i32,
+    },
+    NewtabCommand {
+        query: String,
+    },
     Failed {
         tag: u64,
         message: String,
@@ -316,6 +328,8 @@ static CALLBACKS: Callbacks = Callbacks {
     on_page_text,
     on_status,
     on_tab_metrics,
+    on_tab_pid,
+    on_newtab_command,
 };
 
 fn push_event(event: BridgeEvent) {
@@ -637,6 +651,16 @@ extern "C" fn on_tab_metrics(tag: u64, seq: u64, data: *const c_char) {
             .to_owned()
     };
     push_event(BridgeEvent::TabMetrics { tag, seq, data });
+}
+
+extern "C" fn on_tab_pid(tag: u64, pid: c_int) {
+    push_event(BridgeEvent::TabPid { tag, pid });
+}
+
+extern "C" fn on_newtab_command(query: *const c_char) {
+    push_event(BridgeEvent::NewtabCommand {
+        query: callback_string(query),
+    });
 }
 
 fn cstring(text: &str) -> Option<CString> {
@@ -968,6 +992,13 @@ pub fn tab_metrics(tag: u64, seq: u64) -> bool {
     // SAFETY: `ioncore_cef_tab_metrics` is a plain C call on the UI thread.
     let ok = unsafe { ioncore_cef_tab_metrics(tag, seq) };
     ok != 0
+}
+
+/// Asks the renderer of a browser tag for its process id. The answer arrives
+/// as `BridgeEvent::TabPid`. Returns `false` when the browser or frame is gone.
+pub fn request_pid(tag: u64) -> bool {
+    // SAFETY: `ioncore_cef_request_pid` is a plain C call on the UI thread.
+    unsafe { ioncore_cef_request_pid(tag) != 0 }
 }
 
 /// Runs find-in-page on a browser tag; empty text stops finding.

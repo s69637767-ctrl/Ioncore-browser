@@ -619,3 +619,60 @@ newtab с пустой адресной строкой, дропдаун под�
 по-прежнему рендерится как `data:`-URL; изменение `MODEL_BASE_URL` в
 `embed.rs` было посторонним и откачено (резервная копия в
 `/tmp/opencode/embed.rs.suspicious-backup`).
+
+## Этап 13 — персистентность настроек и закладок, newtab CRUD, CPU вкладок, drag-and-drop и анимации
+
+Этап 13 завершён. Настройки и закладки сохраняются в
+`~/.config/ioncore/config` (`XDG_CONFIG_HOME` или `~/.config`, права 0700/0600,
+атомарная запись temp+rename): выбранный поисковик, AI (`endpoint`, `model`,
+`key`) и список закладок `(url, label)` в пользовательском порядке. Формат —
+строковый `key=value` с percent-encoding; загрузка без создания файлов,
+`--private` не читает и не пишет конфиг. Конфиг — источник правды для UI:
+при старте поисковик, AI и закладки подгружаются сразу, значения зеркалируются
+в legacy-таблицы SQLite для AI-запросов; при первом запуске без конфига
+существующие AI-настройки и закладки из SQLite мигрируют в конфиг. Изменения
+AI, поисковика, добавление закладки (`Ctrl+D`) и импорт Netscape HTML
+синхронизируют конфиг; после импорта список закладок перечитывается из БД.
+
+Newtab CRUD закладок: сетка показывает все закладки (до лимита 200), у каждой
+плитки кнопки редактирования/удаления, карточка «+» открывает форму
+название/URL. Запросы идут через CEF custom scheme `ioncore://bookmarks?action=
+add|edit|delete&...` (`BookmarksSchemeFactory`/`BookmarkCommandHandler` на
+IO-потоке, уведомление UI через новый колбэк `on_newtab_command` в конце
+`ioncore_cef_callbacks`/`Callbacks`); shell валидирует URL (`omnibox::normalize`,
+только http(s), ≤2048 байт), экранирует HTML/JS в новой вкладке, обновляет
+`bookmark_rows` и зеркало SQLite (`import_bookmarks`/`delete_bookmark`), а в
+`--private` меняет только состояние сессии.
+
+CPU в тултипе вкладки: `ShellRenderProcessHandler` в renderer-процессе отвечает
+`getpid()` на process message `ioncore_get_pid`, `ShellClient` принимает ответ и
+вызывает новый колбэк `on_tab_pid`; `ioncore_cef_request_pid(tag)` запрашивается
+при создании вкладки и при наведении. Shell читает `/proc/<pid>/stat`
+(`utime+stime`, поля 14/15 после последнего `)` в comm), хранит базовый замер и
+считает дельту CPU-времени за ≥0.35 с; показ обновляется при hover, при
+недоступности процесса остаются JS/DOM-метрики DevTools.
+
+Drag-and-drop вкладок: порог 4 px, плавное следование вкладки за курсором,
+перестановка по позиции левого края, eased-анимация соседних плиток
+через `tab_positions`/`tab_offsets`; перетаскивание на чип группы добавляет или
+переносит вкладку в группу, сброс ниже tab strip убирает из группы. Панели
+(Downloads/AI/Page AI/Settings/History/Bookmarks) получают лёгкую анимацию
+появления/скрытия (eased opacity, ~130 мс, рендер каждого тика 16 мс, hit-test
+по логическому состоянию), выпадающий список подсказок `#sug` — CSS-transition
+opacity/transform/visibility.
+
+Проверки: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+-- -D warnings`; `cargo clippy -p ioncore --features cef-shell --all-targets
+-- -D warnings`; `cargo test --workspace` и `cargo test -p ioncore --features
+cef-shell` (64 passed, 1 ignored) проходят. Новые тесты: config round-trip/
+экранирование/права файлов и парсер, HTML/JS-экранирование и CRUD-разметка
+newtab, разбор query/валидация URL закладок, парсер `/proc/<pid>/stat`
+(включая comm со скобками), форматирование тултипа без устаревшей строки про
+CPU, правила перестановки и drop в/из группы. Живой UI-прогон на этом этапе
+отложен.
+
+Ограничения этапа 13: закладки в панели и newtab берутся из конфига, а SQLite
+остаётся зеркалом (ручная правка конфига может расходиться с БД до следующей
+операции); CPU-процесс рендерера общий для вкладок одного renderer-процесса
+CEF, поэтому значение может включать несколько вкладок; анимации панелей —
+fade без sliding/scale; drag-группы ограничены чипами первой пары групп.

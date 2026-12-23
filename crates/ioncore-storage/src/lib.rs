@@ -473,6 +473,13 @@ impl Database {
         Ok(())
     }
 
+    fn remove_bookmark(&self, url: &str) -> Result<bool> {
+        Ok(self.connection.execute(
+            "DELETE FROM bookmarks WHERE page_id=(SELECT id FROM pages WHERE url=?1)",
+            params![url],
+        )? > 0)
+    }
+
     fn ai_settings(&self) -> Result<Vec<(String, String)>> {
         Ok(self
             .connection
@@ -889,6 +896,9 @@ impl Storage {
     pub async fn import_bookmark(&self, url: String, label: String, at: i64) -> Result<()> {
         self.call(move |db| db.import_bookmark(&url, &label, at))
             .await
+    }
+    pub async fn remove_bookmark(&self, url: String) -> Result<bool> {
+        self.call(move |db| db.remove_bookmark(&url)).await
     }
     /// Barrier for accepted jobs and explicit WAL checkpoint. A busy reader is
     /// reported; checkpointing never silently claims a fully flushed database.

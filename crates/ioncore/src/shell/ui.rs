@@ -1259,6 +1259,12 @@ pub struct UiState<'a> {
     pub tab_groups: &'a [(u64, u64, usize)],
     pub tab_tooltip: Option<&'a str>,
     pub cursor: (f32, f32),
+    /// Horizontal offsets (logical pixels) for tabs sliding during reorder.
+    pub tab_offsets: &'a [(u64, f32)],
+    pub dragged_tab: Option<u64>,
+    pub tab_drop_group: Option<u64>,
+    /// Panel open/close animation progress (0 hidden .. 1 fully shown).
+    pub panel_progress: f32,
 }
 
 /// View model for the page AI panel.
@@ -1276,6 +1282,7 @@ struct Painter<'a> {
     height: f32,
     atlas: &'a Atlas,
     screen: UiScreen,
+    opacity: f32,
 }
 
 const BG_BACKDROP: [f32; 3] = [0.0, 0.0, 0.0];
@@ -1307,6 +1314,7 @@ impl Painter<'_> {
     }
 
     fn rounded(&mut self, rect: Rect, radius: f32, color: [f32; 3], alpha: f32) {
+        let alpha = alpha * self.opacity;
         if rect.width <= 0.0 || rect.height <= 0.0 || alpha <= 0.0 {
             return;
         }
@@ -1462,9 +1470,16 @@ impl Painter<'_> {
                 ];
                 for (px, py, u, v) in corners {
                     let ndc = self.ndc(px, py);
-                    self.screen
-                        .texts
-                        .push([ndc[0], ndc[1], u, v, color[0], color[1], color[2], 1.0]);
+                    self.screen.texts.push([
+                        ndc[0],
+                        ndc[1],
+                        u,
+                        v,
+                        color[0],
+                        color[1],
+                        color[2],
+                        self.opacity,
+                    ]);
                 }
             }
             pen += advance;
@@ -1492,6 +1507,7 @@ pub fn build(
         height,
         atlas,
         screen: UiScreen::default(),
+        opacity: 1.0,
     };
     let page_top = if state.fullscreen {
         1.0
@@ -1526,10 +1542,14 @@ pub fn build(
         let tab_count = state.tabs.len();
         let active_id = state.tabs.active_id();
         for (index, tab) in state.tabs.iter().enumerate() {
-            let rect = tab_rect(width, index, tab_count);
+            let mut rect = tab_rect(width, index, tab_count);
+            if let Some((_, offset)) = state.tab_offsets.iter().find(|(id, _)| *id == tab.id) {
+                rect.x += *offset;
+            }
             let active = Some(tab.id) == active_id;
             let selected = state.tab_selection.contains(&tab.id);
             let hovered = state.hover_tab == Some(tab.id);
+            let dragged = state.dragged_tab == Some(tab.id);
             let group = state
                 .tab_groups
                 .iter()
@@ -1544,11 +1564,14 @@ pub fn build(
             } else {
                 BG_TAB_IDLE
             };
+            if dragged {
+                painter.rounded(inflate(rect, 1.5), R_TAB + 1.5, ACCENT, 0.55);
+            }
             painter.rounded(
                 rect,
                 R_TAB,
                 fill,
-                if active || selected || hovered {
+                if active || selected || hovered || dragged {
                     1.0
                 } else {
                     0.0
@@ -1776,6 +1799,9 @@ pub fn build(
                     .filter(|(_, group_id, _)| group_id == group)
                     .count();
                 let chip = group_chip_rect(width, displayed);
+                if state.tab_drop_group == Some(*group) {
+                    painter.rounded(inflate(chip, 2.0), R_CHIP + 2.0, ACCENT, 0.45);
+                }
                 painter.rounded(chip, R_CHIP, BG_INPUT, 1.0);
                 let color = GROUP_COLORS[*group as usize % GROUP_COLORS.len()];
                 painter.rounded(
@@ -1845,6 +1871,11 @@ pub fn build(
     // Centered panels with a dimmed backdrop.
     let has_modal = state.panel != Panel::None || state.dialog.is_some();
     if has_modal && !state.fullscreen {
+        let alpha = if state.panel != Panel::None {
+            0.34 * state.panel_progress
+        } else {
+            0.34
+        };
         painter.rect(
             Rect {
                 x: 0.0,
@@ -1853,11 +1884,12 @@ pub fn build(
                 height,
             },
             BG_BACKDROP,
-            0.34,
+            alpha,
         );
     }
 
     if state.panel == Panel::Settings {
+        painter.opacity = state.panel_progress;
         let panel = settings_rect(width, height);
         painter.rounded(panel, R_PANEL, BG_PANEL, 0.99);
         painter.text(
@@ -1924,9 +1956,11 @@ pub fn build(
             let visible = painter.elide(text, 12.0, (input.width - 16.0).max(0.0));
             painter.text(input.x + 8.0, input.y, input.height, &visible, 12.0, TEXT);
         }
+        painter.opacity = 1.0;
     }
 
     if let Some(panel) = panel_rect(width, height, state.panel) {
+        painter.opacity = state.panel_progress;
         painter.rounded(panel, R_PANEL, BG_PANEL, 0.99);
         let title = match state.panel {
             Panel::Downloads => "Downloads",
@@ -2168,6 +2202,7 @@ pub fn build(
             }
             Panel::PageAi | Panel::Settings | Panel::None => {}
         }
+        painter.opacity = 1.0;
     }
 
     if let Some((_, prompt)) = state.permission.as_ref() {
@@ -2372,6 +2407,7 @@ pub fn build(
     if state.panel == Panel::PageAi
         && let Some(view) = state.page_ai.as_ref()
     {
+        painter.opacity = state.panel_progress;
         let panel = page_ai_rect(width, height);
         painter.rounded(panel, R_PANEL, BG_PANEL, 0.99);
         painter.text(
@@ -2460,6 +2496,7 @@ pub fn build(
         let submit = page_ai_submit_rect(panel);
         painter.rounded(submit, 6.0, BG_INPUT, 1.0);
         painter.text(submit.x + 6.0, submit.y, submit.height, "Run", 12.0, TEXT);
+        painter.opacity = 1.0;
     }
 
     let hint_rows = state.hints.len().min(MAX_HINTS);
@@ -2949,6 +2986,10 @@ mod tests {
             tab_groups: &[],
             tab_tooltip: None,
             cursor: (0.0, 0.0),
+            tab_offsets: &[],
+            dragged_tab: None,
+            tab_drop_group: None,
+            panel_progress: 1.0,
         };
         let scene = build(1000.0, 700.0, &atlas, &state);
         let expected_top = 1.0 - 2.0 * CHROME_HEIGHT / 700.0;
@@ -3002,6 +3043,10 @@ mod tests {
             tab_groups: &[],
             tab_tooltip: None,
             cursor: (0.0, 0.0),
+            tab_offsets: &[],
+            dragged_tab: None,
+            tab_drop_group: None,
+            panel_progress: 1.0,
         };
         let panel = settings_rect(1000.0, 700.0);
         assert!((panel.x - (1000.0 - panel.width) / 2.0).abs() < 0.01);
